@@ -12,7 +12,9 @@ Flask + vanilla JS app for tracking the group's weekly Stryktipset **and Europat
 - Data: MongoDB Atlas (`stryk_app` database, `stryk_state` collection), fallback to `stryk_data.json`
 - Live draw data: `https://api.spela.svenskaspel.se/draw/1/{product}/draws` (public, no auth) — same API family/shape for both `stryktipset` and `europatipset`, just a different URL segment — no scraping needed
 - Coupon decode: Gemini API (`google-genai`, `gemini-3.5-flash`), plain-text response parsed by regex (see decode-flow history below)
-- Deploy: Dockerfile + `railway.json`, no Playwright/browser deps needed
+- Deploy: Dockerfile, no Playwright/browser deps needed. Railway service region `us-west2`.
+  - **No `railway.json` anymore (removed 2026-11-28)** — Railway deprecated Config as Code (`railway.json`/`railway.toml`) with a 2026-12-01 cutoff in favour of a TypeScript IaC file (`.railway/railway.ts`), which needs Node.js to plan/apply. For a one-service app that wasn't worth a new toolchain, so the settings `railway.json` held now live on the service itself (dashboard / GraphQL `serviceInstanceUpdate`): `dockerfilePath: "Dockerfile"`, `healthcheckPath: "/"`, `healthcheckTimeout: 300`, restart policy `ON_FAILURE` x10 (already Railway's default). The dashboard still shows builder `RAILPACK` — the `Builder` enum has no Dockerfile value; an explicit `dockerfilePath` is what makes Railway build from the Dockerfile. Change these in the Railway dashboard (service → Settings), not in a repo file.
+  - **Railway CLI** works locally (`railway logs --deployment`, `railway run ...`) and in Claude Code cloud sessions via a `RAILWAY_TOKEN` project token set in the claude.ai/code environment.
 
 ## Data model (`stryk_data.json`)
 ```json
