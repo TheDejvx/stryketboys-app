@@ -1478,14 +1478,31 @@ async function onCouponFileChosen(input) {
 
   const formData = new FormData();
   formData.append('image', file);
+  const uploaderSession = getSession();
+  if (uploaderSession) formData.append('username', uploaderSession.username); // only for server logs
+
+  const showDecodeError = (message, code, ref) => {
+    lastFailedUploadFile = file;
+    if (statusEl) statusEl.innerHTML = `Fel: ${esc(message)}${errorCodeHtml(code, ref)}<br><button class="btn btn-outline" style="margin-top:8px" onclick="startManualCouponEntry()">✏️ Fyll i manuellt istället</button>`;
+    if (btn) { btn.disabled = false; btn.textContent = '📤 Ladda upp kupong'; }
+  };
 
   try {
-    const r = await fetch('/api/coupon/decode', { method: 'POST', body: formData });
-    const data = await r.json();
+    let r, data = null;
+    try {
+      r = await fetch('/api/coupon/decode', { method: 'POST', body: formData });
+    } catch (e) {
+      console.error(e);
+      showDecodeError('Kunde inte nå servern — kolla uppkopplingen och försök igen.', 'NET');
+      return;
+    }
+    try { data = await r.json(); } catch (e) { /* non-JSON answer, e.g. a proxy error page */ }
+    if (!data) {
+      showDecodeError('Servern svarade konstigt — försök igen.', `NET-${r.status}`);
+      return;
+    }
     if (data.status !== 'ok') {
-      lastFailedUploadFile = file;
-      if (statusEl) statusEl.innerHTML = `Fel: ${esc(data.message || 'okänt fel')}<br><button class="btn btn-outline" style="margin-top:8px" onclick="startManualCouponEntry()">✏️ Fyll i manuellt istället</button>`;
-      if (btn) { btn.disabled = false; btn.textContent = '📤 Ladda upp kupong'; }
+      showDecodeError(data.message || 'okänt fel', data.error_code || `HTTP-${r.status}`, data.ref);
       return;
     }
     const detectedProduct = PRODUCTS.includes(data.product) ? data.product : selectedProduct;
@@ -1499,14 +1516,27 @@ async function onCouponFileChosen(input) {
       uploaded_by_username: session ? session.username : null,
       imageUrl: URL.createObjectURL(file),
       imageFile: file,
+      // Which Gemini model read the coupon — decodePreviewHtml() warns to double-check every row
+      // when a fallback (and especially a known-weak one) answered instead of the primary.
+      model: data.model || null,
+      fallback: !!data.fallback,
+      weak_model: !!data.weak_model,
+      ref: data.ref || null,
     };
     render();
   } catch (e) {
-    lastFailedUploadFile = file;
-    if (statusEl) statusEl.innerHTML = `Kunde inte analysera bilden.<br><button class="btn btn-outline" style="margin-top:8px" onclick="startManualCouponEntry()">✏️ Fyll i manuellt istället</button>`;
-    if (btn) { btn.disabled = false; btn.textContent = '📤 Ladda upp kupong'; }
     console.error(e);
+    showDecodeError('Något gick fel i appen när svaret skulle visas.', 'APP');
   }
+}
+
+// "Felkod: AI-BUSY · ref 3fa9c1" — something the group can screenshot/send to David when an
+// upload fails. The code says what went wrong (see the code list above decode_coupon() in
+// app.py); the ref is printed on every server log line for that request, so `railway logs |
+// grep <ref>` finds the exact failure.
+function errorCodeHtml(code, ref) {
+  if (!code) return '';
+  return `<div style="margin-top:6px;font-size:11px;font-family:monospace;opacity:.85">Felkod: ${esc(code)}${ref ? ` · ref ${esc(ref)}` : ''} — skicka till David om det fortsätter</div>`;
 }
 
 // Lets the group proceed even when AI decode keeps failing (e.g. a sustained Gemini outage) —
@@ -1576,7 +1606,18 @@ function decodePreviewHtml() {
     </div>`;
   }).join('');
 
+  const fallbackBanner = p.fallback ? `
+    <div style="margin:14px 16px 0;padding:10px 12px;border-radius:8px;font-size:13px;line-height:1.4;
+                background:${p.weak_model ? 'rgba(220,38,38,.12)' : 'rgba(234,179,8,.15)'};
+                border:1px solid ${p.weak_model ? 'rgba(220,38,38,.5)' : 'rgba(234,179,8,.55)'}">
+      <b>${p.weak_model ? '🚨' : '⚠️'} Reservmodell användes${p.model ? ` (${esc(p.model)})` : ''}</b><br>
+      ${p.weak_model
+        ? 'Den här modellen läser kryssen sämre — räkna med fel på några rader. Gå igenom <b>varje rad</b> mot bilden längst ner innan du sparar.'
+        : 'Huvudmodellen var överbelastad. Kontrollera alla rader extra noga mot bilden längst ner innan du sparar.'}
+    </div>` : '';
+
   return `
+    ${fallbackBanner}
     <div class="form-row" style="padding:14px 16px 0">
       <label>Identifierad som</label>
       <div style="font-size:14px;font-weight:600">${PRODUCT_LABELS[p.product] || p.product}</div>
@@ -1678,12 +1719,12 @@ async function confirmDecodePreview() {
     } else {
       decodePreviewSaving = false;
       render();
-      alert('Kunde inte spara: ' + (data.message || 'okänt fel'));
+      alert(`Kunde inte spara: ${data.message || 'okänt fel'}\n\nFelkod: SAVE-${r.status} — skicka till David om det fortsätter`);
     }
   } catch (e) {
     decodePreviewSaving = false;
     render();
-    alert('Kunde inte spara kupongen.');
+    alert('Kunde inte spara kupongen — kolla uppkopplingen och försök igen.\n\nFelkod: SAVE-NET — skicka till David om det fortsätter');
     console.error(e);
   }
 }
