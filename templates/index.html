@@ -599,7 +599,9 @@ body {
 // granted, this silently re-subscribes with no new prompt — only someone who actually reset the
 // permission (e.g. a reinstall) sees "Tillåt" again. Only bump this again for a deliberate
 // "log everyone out" moment.
-const SESSION_KEY = 'stryk_session_v3';
+// v3 -> v4: sessions now carry a server-signed token (see "AUTH" in app.py), so every old
+// token-less session has to log in once more.
+const SESSION_KEY = 'stryk_session_v4';
 const SESSION_TTL = 30 * 24 * 60 * 60 * 1000; // 30 days
 let pendingAction = null;
 let loginStep = 'login'; // 'login' | 'change'
@@ -611,14 +613,31 @@ function getSession() {
     const raw = localStorage.getItem(SESSION_KEY);
     if (!raw) return null;
     const s = JSON.parse(raw);
-    if (Date.now() - s.ts > SESSION_TTL) return null;
+    if (Date.now() - s.ts > SESSION_TTL || !s.token) return null;
     return s;
   } catch { return null; }
 }
-function setSession(username, display_name) {
-  localStorage.setItem(SESSION_KEY, JSON.stringify({ username, display_name, ts: Date.now() }));
+function setSession(username, display_name, token) {
+  localStorage.setItem(SESSION_KEY, JSON.stringify({ username, display_name, token, ts: Date.now() }));
 }
 function clearSession() { localStorage.removeItem(SESSION_KEY); }
+
+// fetch() for every endpoint that needs a login: sends the session token, and if the server says
+// it's no longer valid (401 — expired, or the password was changed/reset elsewhere) drops the
+// local session and asks for a new login. Endpoints that are open to everyone keep plain fetch().
+async function apiFetch(url, opts = {}) {
+  const s = getSession();
+  const headers = Object.assign({}, opts.headers || {});
+  if (s) headers['Authorization'] = 'Bearer ' + s.token;
+  const r = await fetch(url, Object.assign({}, opts, { headers }));
+  if (r.status === 401 && s) {
+    clearSession();
+    updateAuthUI();
+    render();
+    openLoginModal();
+  }
+  return r;
+}
 function checkAuth() { return !!getSession(); }
 
 function requireAuth(action) {
@@ -678,7 +697,7 @@ async function submitLogin() {
       renderLoginModalStep();
       setTimeout(() => document.getElementById('new-password').focus(), 100);
     } else {
-      setSession(data.username, data.display_name);
+      setSession(data.username, data.display_name, data.token);
       closeLoginModal();
       updateAuthUI();
       if (pendingAction) { pendingAction(); pendingAction = null; }
@@ -705,7 +724,7 @@ async function submitChangePassword() {
     });
     const data = await r.json();
     if (data.status !== 'ok') { errEl.textContent = data.message || 'Kunde inte byta lösenord.'; errEl.style.display = 'block'; return; }
-    setSession(pendingSessionInfo.username, pendingSessionInfo.display_name);
+    setSession(pendingSessionInfo.username, pendingSessionInfo.display_name, data.token);
     const loggedInUsername = pendingSessionInfo.username;
     pendingLoginPassword = null;
     pendingSessionInfo = null;
@@ -843,7 +862,7 @@ async function ensurePushSubscription() {
 function pingActivity() {
   const session = getSession();
   if (!session) return;
-  fetch('/api/activity-ping', {
+  apiFetch('/api/activity-ping', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ username: session.username }),
   }).catch(() => {});
@@ -973,9 +992,13 @@ async function loadData() {
   render();
 }
 async function saveData() {
+  // Saving needs a login. A logged-out viewer's auto-settled results just aren't persisted from
+  // their device — the next logged-in viewer's app (or the official result) settles them anyway.
+  if (!getSession()) return;
   setSaveStatus('saving');
   try {
-    await fetch('/api/save', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(state) });
+    const r = await apiFetch('/api/save', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(state) });
+    if (!r.ok) { setSaveStatus(''); return; }
     setSaveStatus('saved');
     setTimeout(() => setSaveStatus(''), 2000);
   } catch (e) {
@@ -1538,7 +1561,7 @@ async function onCouponFileChosen(input) {
   try {
     let r, data = null;
     try {
-      r = await fetch('/api/coupon/decode', { method: 'POST', body: formData });
+      r = await apiFetch('/api/coupon/decode', { method: 'POST', body: formData });
     } catch (e) {
       console.error(e);
       showDecodeError('Kunde inte nå servern — kolla uppkopplingen och försök igen.', 'NET');
@@ -1752,7 +1775,7 @@ async function confirmDecodePreview() {
     catch (e) { console.error('Could not read image for storage', e); }
   }
   try {
-    const r = await fetch('/api/coupon/save', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+    const r = await apiFetch('/api/coupon/save', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
     const data = await r.json();
     if (data.status === 'ok') {
       state.weeks = state.weeks || [];
@@ -1784,7 +1807,7 @@ function deleteWeek(weekId) {
     state.weeks = (state.weeks || []).filter(w => w.id !== weekId);
     render();
     saveData();
-    fetch(`/api/coupon/image/${encodeURIComponent(weekId)}`, { method: 'DELETE' }).catch(() => {});
+    apiFetch(`/api/coupon/image/${encodeURIComponent(weekId)}`, { method: 'DELETE' }).catch(() => {});
   });
 }
 
@@ -2049,7 +2072,7 @@ async function renderAdminOverview() {
   const goalNotifEl = document.getElementById('admin-goal-notif-body');
   if (!session || !body || !targetsEl) return;
   try {
-    const r = await fetch(`/api/admin/overview?username=${encodeURIComponent(session.username)}`);
+    const r = await apiFetch(`/api/admin/overview?username=${encodeURIComponent(session.username)}`);
     const data = await r.json();
     if (data.status !== 'ok') {
       body.innerHTML = `<div class="no-data"><div class="icon">🔒</div><div>Ingen åtkomst.</div></div>`;
@@ -2198,7 +2221,7 @@ async function saveUploaderTurn() {
   if (!select || !statusEl) return;
   statusEl.textContent = 'Sparar...';
   try {
-    const r = await fetch('/api/admin/set-uploader-turn', {
+    const r = await apiFetch('/api/admin/set-uploader-turn', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ username: session.username, target_username: select.value }),
     });
@@ -2221,7 +2244,7 @@ async function swapUploaderTurn() {
   if (selectA.value === selectB.value) { statusEl.textContent = 'Välj två olika personer.'; return; }
   statusEl.textContent = 'Byter...';
   try {
-    const r = await fetch('/api/admin/swap-uploader-turn', {
+    const r = await apiFetch('/api/admin/swap-uploader-turn', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ username: session.username, user_a: selectA.value, user_b: selectB.value }),
     });
@@ -2244,7 +2267,7 @@ async function resetUserPassword() {
   if (!input.value.trim()) { statusEl.textContent = 'Skriv ett nytt lösenord först.'; return; }
   statusEl.textContent = 'Återställer...';
   try {
-    const r = await fetch('/api/admin/reset-password', {
+    const r = await apiFetch('/api/admin/reset-password', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ username: session.username, target_username: select.value, new_password: input.value.trim() }),
     });
@@ -2261,7 +2284,7 @@ async function toggleGoalNotifications(targetUsername, checkbox) {
   if (!session) return;
   checkbox.disabled = true;
   try {
-    const r = await fetch('/api/admin/goal-notifications', {
+    const r = await apiFetch('/api/admin/goal-notifications', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ username: session.username, target_username: targetUsername, enabled: checkbox.checked }),
     });
@@ -2299,7 +2322,7 @@ async function sendAdminPush() {
   const targets = (checked.length === 0 || checked.includes('all')) ? 'all' : checked;
   statusEl.textContent = 'Skickar...';
   try {
-    const r = await fetch('/api/admin/push-broadcast', {
+    const r = await apiFetch('/api/admin/push-broadcast', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ username: session.username, title, body, targets }),
     });
@@ -2376,7 +2399,7 @@ async function loadHorses() {
   const s = getSession();
   if (!canSeeHorses()) return;
   try {
-    const r = await fetch(`/api/horse/coupons?username=${encodeURIComponent(s.username)}`);
+    const r = await apiFetch(`/api/horse/coupons?username=${encodeURIComponent(s.username)}`);
     const data = await r.json();
     if (data.status !== 'ok') throw new Error(data.message || 'fel');
     horseCoupons = data.coupons || [];
@@ -2397,7 +2420,7 @@ async function refreshHorseGames() {
   if (!ids.length) return;
   await Promise.all(ids.map(async id => {
     try {
-      const r = await fetch(`/api/horse/game/${encodeURIComponent(id)}?username=${encodeURIComponent(s.username)}`);
+      const r = await apiFetch(`/api/horse/game/${encodeURIComponent(id)}?username=${encodeURIComponent(s.username)}`);
       const data = await r.json();
       if (data.status === 'ok') horseGames[id] = data.game;
     } catch (e) { /* keep whatever we had; next poll retries */ }
@@ -2464,7 +2487,7 @@ async function requestHorsePreview(file) {
   formData.append('username', s.username);
   if (file) formData.append('image', file);
   try {
-    const r = await fetch('/api/horse/decode', { method: 'POST', body: formData });
+    const r = await apiFetch('/api/horse/decode', { method: 'POST', body: formData });
     let data = null;
     try { data = await r.json(); } catch (e) { /* non-JSON, e.g. a proxy error page */ }
     if (!data || data.status !== 'ok') {
@@ -2559,7 +2582,7 @@ async function confirmHorsePreview() {
     const payload = { username: s.username, game_id: p.game.id, legs: p.legs };
     if (p.replaceId) payload.id = p.replaceId;
     if (p.imageFile) payload.image_base64 = await fileToBase64(p.imageFile);
-    const r = await fetch('/api/horse/save', {
+    const r = await apiFetch('/api/horse/save', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
     });
     const data = await r.json();
@@ -2580,7 +2603,7 @@ async function deleteHorseCoupon(id) {
   const s = getSession();
   if (!s || !confirm('Ta bort den här V75-kupongen?')) return;
   try {
-    const r = await fetch('/api/horse/delete', {
+    const r = await apiFetch('/api/horse/delete', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: s.username, id }),
     });
     const data = await r.json();

@@ -7,3 +7,4 @@ venv/
 server.log
 coupon_images/
 horse_data.json
+auth_secret.txt
