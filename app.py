@@ -1,5 +1,5 @@
 from flask import Flask, render_template, jsonify, request, Response
-import json, os, re, threading, time, base64, io
+import json, os, re, secrets, threading, time, base64, io
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 from difflib import SequenceMatcher
@@ -1214,12 +1214,31 @@ DECODE_TOTAL_BUDGET_S = 60
 DECODE_ATTEMPT_TIMEOUT_S = 25
 DECODE_MIN_ATTEMPT_S = 5  # don't start an attempt with less budget than this left
 DECODE_RETRYABLE_CODES = (429, 500, 503, 504)
+# Models whose read of the pill grid is known to be noticeably worse (benchmark above) — the
+# decode preview shows a stronger "expect errors" warning when one of these answered.
+DECODE_WEAK_MODELS = ('gemini-3.5-flash-lite',)
 
-def _generate_content_with_retry(client, **kwargs):
+def _gemini_error_detail(e):
+    """Gemini's own human-readable error text (e.g. "no longer available to new users", "quota
+    exceeded", or a region restriction) — logging only the numeric code hid exactly the part that
+    explains *why* a model failed (a 404 on gemini-3-flash-preview from the US-hosted server, while
+    it worked fine from Sweden, was undiagnosable from the code alone)."""
+    msg = getattr(e, 'message', None) or str(e)
+    return ' '.join(str(msg).split())[:400]
+
+class DecodeModelsFailed(Exception):
+    """Every model failed with a retryable error (or the time budget ran out)."""
+
+class DecodeNonRetryable(Exception):
+    """A model failed in a way retrying/falling back won't fix (bad key, malformed request)."""
+
+def _generate_content_with_retry(client, log_prefix='decode_coupon', **kwargs):
     """One attempt per model, in DECODE_MODEL_FALLBACKS order, moving on immediately on any
     retryable failure (or a 404 = model not available to this key). If every model failed and
     there's still budget left, does one more pass after a short pause — a demand spike often
-    clears within seconds. Non-retryable errors (bad key, malformed request) raise immediately."""
+    clears within seconds. Non-retryable errors (bad key, malformed request) raise
+    DecodeNonRetryable immediately; exhausting every model raises DecodeModelsFailed.
+    Returns (response, model_id) so the caller can tell the user when a fallback answered."""
     from google.genai import errors as genai_errors
     from google.genai import types as genai_types
     deadline = time.monotonic() + DECODE_TOTAL_BUDGET_S
@@ -1228,51 +1247,73 @@ def _generate_content_with_retry(client, **kwargs):
         if pass_num == 2:
             if deadline - time.monotonic() < DECODE_MIN_ATTEMPT_S + 2:
                 break
-            print('decode_coupon: every model failed — one more pass in 2s')
+            print(f'{log_prefix}: every model failed — one more pass in 2s')
             time.sleep(2)
         for model in DECODE_MODEL_FALLBACKS:
             remaining = deadline - time.monotonic()
             if remaining < DECODE_MIN_ATTEMPT_S:
-                print(f'decode_coupon: time budget ({DECODE_TOTAL_BUDGET_S}s) used up — giving up')
-                raise last_error or TimeoutError('Kodningen tog för lång tid')
+                print(f'{log_prefix}: time budget ({DECODE_TOTAL_BUDGET_S}s) used up — giving up')
+                raise DecodeModelsFailed(f'time budget used up; last error: {last_error}')
             timeout_ms = int(min(DECODE_ATTEMPT_TIMEOUT_S, remaining) * 1000)
             config = genai_types.GenerateContentConfig(http_options=genai_types.HttpOptions(timeout=timeout_ms))
             try:
                 resp = client.models.generate_content(model=model, config=config, **kwargs)
-                if model != DECODE_MODEL_FALLBACKS[0] or pass_num > 1:
-                    print(f'decode_coupon: answered by {model} (pass {pass_num})')
-                return resp
+                print(f'{log_prefix}: answered by {model} (pass {pass_num})')
+                return resp, model
             except genai_errors.APIError as e:
                 last_error = e
+                detail = _gemini_error_detail(e)
                 if e.code == 404 or e.code in DECODE_RETRYABLE_CODES:
-                    print(f'decode_coupon: {model} failed with {e.code} {e.status} — trying next model')
+                    print(f'{log_prefix}: {model} failed with {e.code} {e.status} — {detail} — trying next model')
                     continue
-                print(f'decode_coupon: {model} failed with non-retryable {e.code} {e.status}')
-                raise
+                print(f'{log_prefix}: {model} failed with non-retryable {e.code} {e.status} — {detail}')
+                raise DecodeNonRetryable(f'{model}: {e.code} {e.status} — {detail}') from e
             except Exception as e:
                 # Not a structured API error — most likely the per-attempt timeout firing, or
                 # some other transport failure. Treated as retryable: move on to the next model.
                 last_error = e
-                print(f'decode_coupon: {model} failed with {type(e).__name__}: {e} — trying next model')
-    raise last_error or TimeoutError('Kodningen tog för lång tid')
+                print(f'{log_prefix}: {model} failed with {type(e).__name__}: {_gemini_error_detail(e)} — trying next model')
+    raise DecodeModelsFailed(f'every model failed; last error: {last_error}')
+
+# Every decode failure returns a short, stable error_code plus a per-request `ref` — shown in the
+# app as e.g. "Felkod: AI-BUSY · ref 3fa9c1" so the group can just send that to David, who can
+# then find the exact request in `railway logs` (every log line for a decode is prefixed with
+# its ref). Codes:
+#   NO-KEY    GEMINI_API_KEY missing on the server          (config — David's to fix)
+#   NO-IMG    request had no image                          (client bug)
+#   IMG-READ  Pillow couldn't open the file                 (odd format — try a screenshot)
+#   AI-BUSY   every Gemini model was overloaded/out of quota/timed out within the time budget
+#   AI-ERR    Gemini refused in a non-retryable way         (bad key, malformed request, ...)
+#   AI-EMPTY  a model answered with no text
+#   AI-PARSE  the answer had no parsable ROW lines
+#   AI-ROWS   parsed row count didn't match the draw's      (usually a cropped photo)
+# The frontend adds its own NET (decode request itself failed / non-JSON answer) and SAVE /
+# SAVE-NET codes for the save step.
+def _decode_error(ref, code, message, status=500, detail=None):
+    print(f'decode_coupon [{ref}]: ERROR {code} — {detail or message}')
+    return jsonify({'status': 'error', 'error_code': code, 'ref': ref, 'message': message}), status
 
 @app.route('/api/coupon/decode', methods=['POST'])
 def decode_coupon():
+    ref = secrets.token_hex(3)
+    log_prefix = f'decode_coupon [{ref}]'
     client = get_gemini()
     if client is None:
-        return jsonify({'status': 'error', 'message': 'GEMINI_API_KEY not configured on the server'}), 500
+        return _decode_error(ref, 'NO-KEY', 'Servern saknar AI-nyckel.')
     if 'image' not in request.files:
-        return jsonify({'status': 'error', 'message': 'No image uploaded'}), 400
+        return _decode_error(ref, 'NO-IMG', 'Ingen bild skickades.', 400)
 
     img = request.files['image']
     img_bytes = img.read()
     media_type = img.mimetype or 'image/jpeg'
+    uploader = request.form.get('username') or '?'
+    print(f'{log_prefix}: start — user={uploader}, {len(img_bytes)} bytes, {media_type}')
 
     try:
         pil_img = Image.open(io.BytesIO(img_bytes))
         pil_img.load()
     except Exception as e:
-        return jsonify({'status': 'error', 'message': f'Kunde inte läsa bildformatet: {e}'}), 400
+        return _decode_error(ref, 'IMG-READ', 'Kunde inte läsa bildformatet — prova en vanlig skärmdump.', 400, detail=str(e))
 
     # Product isn't known yet — fetch both live draws up front so we can auto-detect
     # afterward by matching decoded team names against each one's fixtures.
@@ -1289,8 +1330,9 @@ def decode_coupon():
         # frontend always shows it as an editable preview (with the original photo visible
         # alongside it) rather than expecting a perfect unassisted read.
         from google.genai import types as genai_types
-        resp = _generate_content_with_retry(
+        resp, used_model = _generate_content_with_retry(
             client,
+            log_prefix=log_prefix,
             contents=[
                 build_describe_prompt(expected_rows),
                 genai_types.Part.from_bytes(data=img_bytes, mime_type=media_type),
@@ -1298,29 +1340,23 @@ def decode_coupon():
         )
         analysis_text = resp.text or ''
         if not analysis_text.strip():
-            return jsonify({'status': 'error', 'message': 'Model returned no analysis'}), 500
-        print('--- coupon decode raw analysis ---')
+            return _decode_error(ref, 'AI-EMPTY', 'AI:n gav inget svar — försök igen.', detail=f'{used_model} returned empty text')
+        print(f'--- {log_prefix} raw analysis ({used_model}) ---')
         print(analysis_text)
-        print('--- end raw analysis ---')
+        print(f'--- {log_prefix} end raw analysis ---')
         system_type, rows = parse_decode_analysis(analysis_text)
         if not rows:
-            return jsonify({'status': 'error', 'message': 'Could not parse the model’s analysis — try again'}), 500
+            return _decode_error(ref, 'AI-PARSE', 'Kunde inte tolka AI:ns svar — försök igen.', detail=f'{used_model}: no ROW lines parsed')
         if len(rows) not in valid_row_counts:
             expected_str = '/'.join(str(n) for n in sorted(valid_row_counts))
-            print(f'WARNING: parsed {len(rows)} rows, expected one of {expected_str}')
-            return jsonify({
-                'status': 'error',
-                'message': f'Läste {len(rows)} rader, förväntade {expected_str} — försök igen',
-            }), 500
+            return _decode_error(ref, 'AI-ROWS', f'Läste {len(rows)} rader, förväntade {expected_str} — kolla att hela kupongen syns på bilden och försök igen.',
+                                 detail=f'{used_model}: parsed {len(rows)} rows, expected {expected_str}')
+    except DecodeModelsFailed as e:
+        return _decode_error(ref, 'AI-BUSY', 'AI-tolkningen är överbelastad just nu. Försök igen om en stund, eller fyll i manuellt.', detail=str(e))
+    except DecodeNonRetryable as e:
+        return _decode_error(ref, 'AI-ERR', 'AI-tolkningen misslyckades.', detail=str(e))
     except Exception as e:
-        # Every model failed / budget ran out. The raw Gemini error is a long JSON blob that
-        # means nothing to the group — it's already in the server logs (printed per attempt
-        # above), so show a plain message; the frontend adds the manual-entry button.
-        print(f'decode_coupon: giving up — {type(e).__name__}: {e}')
-        return jsonify({
-            'status': 'error',
-            'message': 'AI-tolkningen är överbelastad just nu. Försök igen om en stund, eller fyll i manuellt.',
-        }), 500
+        return _decode_error(ref, 'AI-ERR', 'AI-tolkningen misslyckades.', detail=f'{type(e).__name__}: {e}')
 
     # Auto-detect which product this is: fuzzy-match the decoded team names against each
     # product's live draw and pick whichever one actually explains the coupon.
@@ -1349,12 +1385,19 @@ def decode_coupon():
             row['low_confidence'] = True
 
     draw = draws[best_product]
+    print(f'{log_prefix}: ok — {used_model}, {best_product}, {len(rows)} rows')
     return jsonify({
         'status': 'ok',
         'system_type': system_type,
         'rows': rows,
         'draw_number': (draw or {}).get('draw_number'),
         'product': best_product,
+        # Which model actually read the coupon — the preview warns to double-check every row when
+        # it wasn't the primary (and more strongly for a known-weak one), see decodePreviewHtml().
+        'model': used_model,
+        'fallback': used_model != DECODE_MODEL_FALLBACKS[0],
+        'weak_model': used_model in DECODE_WEAK_MODELS,
+        'ref': ref,
     })
 
 @app.route('/api/coupon/save', methods=['POST'])
