@@ -1184,75 +1184,77 @@ def fuzzy_match_event(home, away, events):
             best, best_score = ev, score
     return best, best_score
 
-# Gemini occasionally returns a transient 503 ("This model is currently experiencing high
-# demand... usually temporary") or 429 (rate limit) — both explicitly say to just retry, but
-# decode_coupon() used to surface the raw error straight to the user on the very first failure,
-# forcing a manual re-upload of the same photo for something that often clears up in seconds.
-#
-# On top of retrying, this also falls through to a different model entirely if the first one
-# keeps failing — asked for directly after a real 503 report, since a demand spike can hit one
-# specific model ID without affecting others. gemini-3.5-flash stays first/primary: it's the one
-# specifically confirmed (after 10 rounds of testing — see "Coupon decode flow" in CLAUDE.md) to
-# actually read the pill grid correctly, so falling back away from it should only kick in when
-# it's genuinely unavailable, not swap it out by default. The fallback IDs below are a best-effort
-# guess at what's currently on the free tier, NOT independently verified against the live API the
-# way gemini-3.5-flash itself was (that took a standalone test script against the real key) — same
-# "trust the live API error over docs" caveat as always in this file. Check server logs after this
-# ships to see which model (if any) actually ends up answering, and correct the list if needed.
-DECODE_MODEL_FALLBACKS = ('gemini-3.5-flash', 'gemini-flash-latest', 'gemini-2.5-flash')
+# Model fallback chain + a hard overall time budget for decode. History (see "Coupon decode
+# flow" in CLAUDE.md for the full story):
+#  - The original fallbacks (gemini-flash-latest, gemini-2.5-flash) were never verified and
+#    turned out to 404 for this key ("no longer available to new users") — so the "fallback"
+#    never actually fell back to anything, and every Gemini free-tier overload of the primary
+#    surfaced as a hard decode failure.
+#  - Retrying the *same* overloaded model with 2s/5s backoff mostly just burned time: Railway
+#    logs on 2026-11-28 showed 429 RESOURCE_EXHAUSTED (daily free-tier quota — retrying in a few
+#    seconds can never help) and 503/504 (demand spike) on gemini-3.5-flash, while other model IDs
+#    answered fine at the very same moment. Moving on to the next model is the better bet.
+# Every ID below was verified on 2026-11-28 against the live API with the production key, and
+# benchmarked on a real stored coupon photo with hand-corrected picks as ground truth:
+#   gemini-3.5-flash        — the long-standing primary (v11 decode testing); 429 that day
+#   gemini-3-flash-preview  — 13/13 rows correct, ~9s
+#   gemini-3.8-flash        — 503 overloaded that day; newest Flash, not yet benchmarked
+#   gemini-3.5-flash-lite   — 8/13 correct, ~3s: worse at the pill grid, so last resort only
+#                             (the editable preview catches its misreads; better than an error)
+# Re-run that benchmark before reordering this list — "the model exists" is not the same as
+# "the model reads the pill grid correctly".
+DECODE_MODEL_FALLBACKS = ('gemini-3.5-flash', 'gemini-3-flash-preview', 'gemini-3.8-flash', 'gemini-3.5-flash-lite')
 
-# Bug fixed: decode could hang forever with no error at all — the "Analyserar..." button just sat
-# there indefinitely. Root cause: nothing anywhere in the chain (the Gemini SDK call itself,
-# Flask, Waitress) had any timeout configured, so a slow/stuck response from Gemini meant the
-# request to /api/coupon/decode simply never completed — no exception for the retry/fallback
-# ladder below to react to, and no error for the frontend's existing manual-fallback UI to show,
-# since that only triggers on an actual rejected fetch. A real coupon photo normally decodes in a
-# few seconds; 45s is generous headroom for a slow response while still failing fast enough to
-# let retry/fallback (and ultimately "✏️ Fyll i manuellt istället") actually kick in.
-DECODE_TIMEOUT_MS = 45_000
+# Hard ceiling for the whole decode call, across every model/attempt — so the user always gets
+# either a result or the "✏️ Fyll i manuellt istället" fallback within about a minute, instead
+# of the old worst case (3 models x 3 attempts x 45s timeout + backoff, ~7 min) that looked like
+# a hang. Each attempt's own HTTP timeout is capped at DECODE_ATTEMPT_TIMEOUT_S and also at
+# whatever's left of the budget; a healthy decode takes ~3-10s.
+DECODE_TOTAL_BUDGET_S = 60
+DECODE_ATTEMPT_TIMEOUT_S = 25
+DECODE_MIN_ATTEMPT_S = 5  # don't start an attempt with less budget than this left
+DECODE_RETRYABLE_CODES = (429, 500, 503, 504)
 
 def _generate_content_with_retry(client, **kwargs):
+    """One attempt per model, in DECODE_MODEL_FALLBACKS order, moving on immediately on any
+    retryable failure (or a 404 = model not available to this key). If every model failed and
+    there's still budget left, does one more pass after a short pause — a demand spike often
+    clears within seconds. Non-retryable errors (bad key, malformed request) raise immediately."""
     from google.genai import errors as genai_errors
     from google.genai import types as genai_types
-    config = genai_types.GenerateContentConfig(http_options=genai_types.HttpOptions(timeout=DECODE_TIMEOUT_MS))
-    # Shorter per-model backoff than a single-model retry would use (2s/5s, not up to 3 rounds) —
-    # with up to 3 models to fall through to as well now, giving each one the full 2/5/10s ladder
-    # would risk a worst case well over a minute before ever reaching the last candidate.
-    delays = (2, 5)
+    deadline = time.monotonic() + DECODE_TOTAL_BUDGET_S
     last_error = None
-    for model in DECODE_MODEL_FALLBACKS:
-        for attempt, delay in enumerate((0,) + delays):
-            if delay:
-                print(f'decode_coupon: retrying {model} in {delay}s (attempt {attempt + 1})')
-                time.sleep(delay)
+    for pass_num in (1, 2):
+        if pass_num == 2:
+            if deadline - time.monotonic() < DECODE_MIN_ATTEMPT_S + 2:
+                break
+            print('decode_coupon: every model failed — one more pass in 2s')
+            time.sleep(2)
+        for model in DECODE_MODEL_FALLBACKS:
+            remaining = deadline - time.monotonic()
+            if remaining < DECODE_MIN_ATTEMPT_S:
+                print(f'decode_coupon: time budget ({DECODE_TOTAL_BUDGET_S}s) used up — giving up')
+                raise last_error or TimeoutError('Kodningen tog för lång tid')
+            timeout_ms = int(min(DECODE_ATTEMPT_TIMEOUT_S, remaining) * 1000)
+            config = genai_types.GenerateContentConfig(http_options=genai_types.HttpOptions(timeout=timeout_ms))
             try:
                 resp = client.models.generate_content(model=model, config=config, **kwargs)
-                if model != DECODE_MODEL_FALLBACKS[0]:
-                    print(f'decode_coupon: fell back to {model} successfully')
+                if model != DECODE_MODEL_FALLBACKS[0] or pass_num > 1:
+                    print(f'decode_coupon: answered by {model} (pass {pass_num})')
                 return resp
             except genai_errors.APIError as e:
                 last_error = e
-                if e.code == 404:
-                    # Model doesn't exist / isn't available to this key — no point retrying it,
-                    # move straight to the next candidate.
-                    print(f'decode_coupon: {model} unavailable (404) — trying next model')
-                    break
-                if e.code not in (429, 500, 503, 504) or attempt == len(delays):
+                if e.code == 404 or e.code in DECODE_RETRYABLE_CODES:
                     print(f'decode_coupon: {model} failed with {e.code} {e.status} — trying next model')
-                    break
-                print(f'decode_coupon: {model} failed with {e.code} {e.status} — will retry')
+                    continue
+                print(f'decode_coupon: {model} failed with non-retryable {e.code} {e.status}')
+                raise
             except Exception as e:
-                # Not a structured API error response — most likely the DECODE_TIMEOUT_MS above
-                # actually firing (a genuine network-level timeout isn't a genai_errors.APIError),
-                # but could be any other transport failure. Treated the same as a retryable
-                # APIError rather than letting it escape immediately and fail the whole decode on
-                # one slow response.
+                # Not a structured API error — most likely the per-attempt timeout firing, or
+                # some other transport failure. Treated as retryable: move on to the next model.
                 last_error = e
-                if attempt == len(delays):
-                    print(f'decode_coupon: {model} failed with {type(e).__name__}: {e} — trying next model')
-                    break
-                print(f'decode_coupon: {model} failed with {type(e).__name__}: {e} — will retry')
-    raise last_error
+                print(f'decode_coupon: {model} failed with {type(e).__name__}: {e} — trying next model')
+    raise last_error or TimeoutError('Kodningen tog för lång tid')
 
 @app.route('/api/coupon/decode', methods=['POST'])
 def decode_coupon():
@@ -1311,7 +1313,14 @@ def decode_coupon():
                 'message': f'Läste {len(rows)} rader, förväntade {expected_str} — försök igen',
             }), 500
     except Exception as e:
-        return jsonify({'status': 'error', 'message': str(e)}), 500
+        # Every model failed / budget ran out. The raw Gemini error is a long JSON blob that
+        # means nothing to the group — it's already in the server logs (printed per attempt
+        # above), so show a plain message; the frontend adds the manual-entry button.
+        print(f'decode_coupon: giving up — {type(e).__name__}: {e}')
+        return jsonify({
+            'status': 'error',
+            'message': 'AI-tolkningen är överbelastad just nu. Försök igen om en stund, eller fyll i manuellt.',
+        }), 500
 
     # Auto-detect which product this is: fuzzy-match the decoded team names against each
     # product's live draw and pick whichever one actually explains the coupon.
