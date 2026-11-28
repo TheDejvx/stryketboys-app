@@ -1201,8 +1201,20 @@ def fuzzy_match_event(home, away, events):
 # ships to see which model (if any) actually ends up answering, and correct the list if needed.
 DECODE_MODEL_FALLBACKS = ('gemini-3.5-flash', 'gemini-flash-latest', 'gemini-2.5-flash')
 
+# Bug fixed: decode could hang forever with no error at all — the "Analyserar..." button just sat
+# there indefinitely. Root cause: nothing anywhere in the chain (the Gemini SDK call itself,
+# Flask, Waitress) had any timeout configured, so a slow/stuck response from Gemini meant the
+# request to /api/coupon/decode simply never completed — no exception for the retry/fallback
+# ladder below to react to, and no error for the frontend's existing manual-fallback UI to show,
+# since that only triggers on an actual rejected fetch. A real coupon photo normally decodes in a
+# few seconds; 45s is generous headroom for a slow response while still failing fast enough to
+# let retry/fallback (and ultimately "✏️ Fyll i manuellt istället") actually kick in.
+DECODE_TIMEOUT_MS = 45_000
+
 def _generate_content_with_retry(client, **kwargs):
     from google.genai import errors as genai_errors
+    from google.genai import types as genai_types
+    config = genai_types.GenerateContentConfig(http_options=genai_types.HttpOptions(timeout=DECODE_TIMEOUT_MS))
     # Shorter per-model backoff than a single-model retry would use (2s/5s, not up to 3 rounds) —
     # with up to 3 models to fall through to as well now, giving each one the full 2/5/10s ladder
     # would risk a worst case well over a minute before ever reaching the last candidate.
@@ -1214,7 +1226,7 @@ def _generate_content_with_retry(client, **kwargs):
                 print(f'decode_coupon: retrying {model} in {delay}s (attempt {attempt + 1})')
                 time.sleep(delay)
             try:
-                resp = client.models.generate_content(model=model, **kwargs)
+                resp = client.models.generate_content(model=model, config=config, **kwargs)
                 if model != DECODE_MODEL_FALLBACKS[0]:
                     print(f'decode_coupon: fell back to {model} successfully')
                 return resp
@@ -1229,6 +1241,17 @@ def _generate_content_with_retry(client, **kwargs):
                     print(f'decode_coupon: {model} failed with {e.code} {e.status} — trying next model')
                     break
                 print(f'decode_coupon: {model} failed with {e.code} {e.status} — will retry')
+            except Exception as e:
+                # Not a structured API error response — most likely the DECODE_TIMEOUT_MS above
+                # actually firing (a genuine network-level timeout isn't a genai_errors.APIError),
+                # but could be any other transport failure. Treated the same as a retryable
+                # APIError rather than letting it escape immediately and fail the whole decode on
+                # one slow response.
+                last_error = e
+                if attempt == len(delays):
+                    print(f'decode_coupon: {model} failed with {type(e).__name__}: {e} — trying next model')
+                    break
+                print(f'decode_coupon: {model} failed with {type(e).__name__}: {e} — will retry')
     raise last_error
 
 @app.route('/api/coupon/decode', methods=['POST'])
