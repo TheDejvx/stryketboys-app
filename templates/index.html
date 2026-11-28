@@ -77,13 +77,18 @@ body {
 }
 
 /* ── TABS ── */
-.tab-bar { display: flex; gap: 6px; margin-bottom: 14px; overflow-x: auto; scrollbar-width: none; }
-.tab-bar::-webkit-scrollbar { display: none; }
+/* Icon above a short label, so up to five tabs (David sees Hästarna + Admin) fit side by side on
+   a phone. A sideways-scrolling bar was tried first and left the last tabs clipped or entirely
+   off-screen, with nothing hinting that you could scroll. */
+.tab-bar { display: flex; gap: 6px; margin-bottom: 14px; }
 .tab-btn {
-  flex: 1; background: rgba(255,255,255,.08); border: none; color: rgba(255,255,255,.7);
-  padding: 10px 8px; border-radius: 9px; font-size: 13px; font-weight: 700; cursor: pointer;
+  flex: 1 1 0; min-width: 0; background: rgba(255,255,255,.08); border: none; color: rgba(255,255,255,.7);
+  padding: 7px 4px; border-radius: 9px; font-size: 11.5px; font-weight: 700; cursor: pointer;
   transition: all .15s; white-space: nowrap;
+  display: flex; flex-direction: column; align-items: center; gap: 2px;
 }
+.tab-btn .tab-icon { font-size: 17px; line-height: 1.1; }
+.tab-btn .tab-label { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 .tab-btn:hover { background: rgba(255,255,255,.14); }
 .tab-btn.active { background: var(--white); color: var(--primary-dark); }
 .tab-content { display: none; }
@@ -364,11 +369,11 @@ body {
   <div class="page-content">
 
     <div class="tab-bar">
-      <button class="tab-btn active" id="tab-btn-kupong" onclick="switchTab('kupong')">🎟️ Kupong</button>
-      <button class="tab-btn" id="tab-btn-historik" onclick="switchTab('historik')">📜 Historik</button>
-      <button class="tab-btn" id="tab-btn-statistik" onclick="switchTab('statistik')">📈 Statistik</button>
-      <button class="tab-btn" id="tab-btn-hastar" onclick="switchTab('hastar')" style="display:none">🐴 Hästarna</button>
-      <button class="tab-btn" id="tab-btn-admin" onclick="switchTab('admin')" style="display:none">🛠️ Admin</button>
+      <button class="tab-btn active" id="tab-btn-kupong" onclick="switchTab('kupong')"><span class="tab-icon">🎟️</span><span class="tab-label">Kupong</span></button>
+      <button class="tab-btn" id="tab-btn-historik" onclick="switchTab('historik')"><span class="tab-icon">📜</span><span class="tab-label">Historik</span></button>
+      <button class="tab-btn" id="tab-btn-statistik" onclick="switchTab('statistik')"><span class="tab-icon">📈</span><span class="tab-label">Statistik</span></button>
+      <button class="tab-btn" id="tab-btn-hastar" onclick="switchTab('hastar')" style="display:none"><span class="tab-icon">🐴</span><span class="tab-label">Hästarna</span></button>
+      <button class="tab-btn" id="tab-btn-admin" onclick="switchTab('admin')" style="display:none"><span class="tab-icon">🛠️</span><span class="tab-label">Admin</span></button>
     </div>
 
     <!-- KUPONG -->
