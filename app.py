@@ -1865,6 +1865,9 @@ def trim_v75_game(game):
                 'scratched': bool(s.get('scratched')),
                 'place': (s.get('result') or {}).get('place'),
                 'odds': (pools.get('vinnare') or {}).get('odds'),
+                # Once the race is run: the settled vinnare odds as a plain decimal (20.09) —
+                # verified against a real decided race, where this matched pools.vinnare.odds 2009.
+                'final_odds': (s.get('result') or {}).get('finalOdds'),
                 'bet_distribution': (pools.get('V75') or {}).get('betDistribution'),
             })
         finished = race.get('status') == 'results'
