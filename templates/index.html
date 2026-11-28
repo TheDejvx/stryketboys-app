@@ -77,7 +77,8 @@ body {
 }
 
 /* ── TABS ── */
-.tab-bar { display: flex; gap: 6px; margin-bottom: 14px; }
+.tab-bar { display: flex; gap: 6px; margin-bottom: 14px; overflow-x: auto; scrollbar-width: none; }
+.tab-bar::-webkit-scrollbar { display: none; }
 .tab-btn {
   flex: 1; background: rgba(255,255,255,.08); border: none; color: rgba(255,255,255,.7);
   padding: 10px 8px; border-radius: 9px; font-size: 13px; font-weight: 700; cursor: pointer;
@@ -314,6 +315,35 @@ body {
 .target-chip input { accent-color: var(--primary); }
 .target-chip.checked { background: var(--primary); border-color: var(--primary); color: var(--white); }
 
+/* ── HÄSTARNA ── */
+.horse-leg { padding: 10px 14px; border-bottom: 1px solid var(--border); }
+.horse-leg:last-child { border-bottom: none; }
+.horse-leg.leg-correct { background: var(--win-bg); }
+.horse-leg.leg-wrong { background: var(--loss-bg); }
+.horse-leg-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; }
+.horse-leg-title { font-weight: 700; font-size: 13px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.horse-leg-sub { font-size: 11px; color: var(--muted); margin-top: 4px; }
+.horse-leg-head .horse-leg-sub { margin-top: 0; white-space: nowrap; }
+.horse-picks { display: flex; flex-wrap: wrap; gap: 4px; }
+.horse-pick {
+  min-width: 26px; height: 25px; padding: 0 6px; border-radius: 7px;
+  display: inline-flex; align-items: center; justify-content: center;
+  font-size: 12px; font-weight: 700; background: var(--primary); color: var(--white);
+}
+.horse-pick.winner { background: var(--win); }
+.horse-pick.scratched { background: var(--pending-bg); color: var(--muted); text-decoration: line-through; }
+.horse-chip-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 6px; }
+.horse-chip {
+  display: flex; gap: 6px; align-items: center; padding: 7px 8px; min-width: 0;
+  border: 1.5px solid var(--border); border-radius: 8px; background: var(--white); color: var(--text);
+  font-size: 12px; text-align: left; cursor: pointer; user-select: none;
+}
+.horse-chip .num { font-weight: 800; min-width: 18px; }
+.horse-chip .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.horse-chip.selected { background: var(--primary); border-color: var(--primary); color: var(--white); }
+.horse-chip.scratched { opacity: .45; text-decoration: line-through; }
+.horse-warning { margin: 10px 16px 0; padding: 8px 10px; border-radius: 8px; background: #fff8e1; color: #8a5a00; font-size: 12px; }
+
 @media (max-width: 480px) {
   .summary-item .value { font-size: 15px; }
   .summary-item .label { font-size: 9px; }
@@ -337,6 +367,7 @@ body {
       <button class="tab-btn active" id="tab-btn-kupong" onclick="switchTab('kupong')">🎟️ Kupong</button>
       <button class="tab-btn" id="tab-btn-historik" onclick="switchTab('historik')">📜 Historik</button>
       <button class="tab-btn" id="tab-btn-statistik" onclick="switchTab('statistik')">📈 Statistik</button>
+      <button class="tab-btn" id="tab-btn-hastar" onclick="switchTab('hastar')" style="display:none">🐴 Hästarna</button>
       <button class="tab-btn" id="tab-btn-admin" onclick="switchTab('admin')" style="display:none">🛠️ Admin</button>
     </div>
 
@@ -443,6 +474,13 @@ body {
 
     <!-- ADMIN (David only — tab button and content both gated client-side by is_admin; the
          actual data fetch is separately gated server-side, see _require_admin() in app.py) -->
+    <!-- HÄSTARNA (V75) — only David and Tommy, see canSeeHorses() -->
+    <div class="tab-content" id="tab-hastar">
+      <div id="horse-body">
+        <div class="card"><div class="loading-row">Laddar...</div></div>
+      </div>
+    </div>
+
     <div class="tab-content" id="tab-admin">
       <div class="card">
         <div class="card-header"><h2>📣 Skicka push-notis</h2></div>
@@ -834,6 +872,14 @@ function updateAuthUI() {
   }
   const adminBtn = document.getElementById('tab-btn-admin');
   if (adminBtn) adminBtn.style.display = isAdminUser() ? '' : 'none';
+  const horseBtn = document.getElementById('tab-btn-hastar');
+  if (horseBtn) horseBtn.style.display = canSeeHorses() ? '' : 'none';
+  if (!canSeeHorses()) {
+    // Logged out (or someone else logged in) — drop anything already fetched and leave the tab.
+    horseCoupons = null; horseGames = {}; horsePreview = null;
+    const horseTab = document.getElementById('tab-hastar');
+    if (horseTab && horseTab.classList.contains('active')) switchTab('kupong');
+  }
 }
 
 // ── STATE ──
@@ -1129,11 +1175,13 @@ function switchTab(name) {
   document.getElementById('tab-' + name).classList.add('active');
   document.getElementById('tab-btn-' + name).classList.add('active');
   if (name === 'admin') renderAdminOverview();
+  if (name === 'hastar') loadHorses();
 }
 
 // ── RENDER ──
 function render() {
   updateAuthUI();
+  renderHorses();
   renderKupong();
   renderHistory();
   renderStats();
@@ -2304,6 +2352,301 @@ if ('serviceWorker' in navigator) {
     // be allowed to claim it (see add_sw_scope_header in app.py).
     navigator.serviceWorker.register('/static/sw.js', { scope: '/' }).catch(e => console.error('sw register', e));
   });
+}
+
+// ── HÄSTARNA (V75) ──
+// Its own tab, visible only to HORSE_VIEWERS (and only an admin can upload/delete). This is just
+// UI gating — the server re-checks the username on every /api/horse/* call (HORSE_VIEWERS and
+// _require_admin() in app.py), and the coupons never travel in /api/data at all.
+const HORSE_VIEWERS = ['david', 'tommy'];
+let horseCoupons = null;     // null = not fetched yet
+let horseGames = {};         // game_id -> trimmed ATG game (legs, starts, winners)
+let horsePreview = null;     // { game, legs, imageUrl, imageFile, decode_error, model, replaceId }
+let horseLoadError = null;
+let horseUploadBusy = false;
+let horseUploadStatus = '';
+let horseSaving = false;
+
+function canSeeHorses() {
+  const s = getSession();
+  return !!(s && HORSE_VIEWERS.includes((s.username || '').toLowerCase()));
+}
+
+async function loadHorses() {
+  const s = getSession();
+  if (!canSeeHorses()) return;
+  try {
+    const r = await fetch(`/api/horse/coupons?username=${encodeURIComponent(s.username)}`);
+    const data = await r.json();
+    if (data.status !== 'ok') throw new Error(data.message || 'fel');
+    horseCoupons = data.coupons || [];
+    horseLoadError = null;
+  } catch (e) {
+    horseLoadError = 'Kunde inte hämta hästkupongerna.';
+  }
+  renderHorses();
+  await refreshHorseGames();
+}
+
+// Fully decided games never change, so they're only ever fetched once per page load.
+async function refreshHorseGames() {
+  const s = getSession();
+  if (!s || !horseCoupons) return;
+  const ids = [...new Set(horseCoupons.map(c => c.game_id))]
+    .filter(id => !(horseGames[id] && horseGames[id].status === 'results'));
+  if (!ids.length) return;
+  await Promise.all(ids.map(async id => {
+    try {
+      const r = await fetch(`/api/horse/game/${encodeURIComponent(id)}?username=${encodeURIComponent(s.username)}`);
+      const data = await r.json();
+      if (data.status === 'ok') horseGames[id] = data.game;
+    } catch (e) { /* keep whatever we had; next poll retries */ }
+  }));
+  renderHorses();
+}
+setInterval(() => {
+  const tab = document.getElementById('tab-hastar');
+  if (tab && tab.classList.contains('active') && document.visibilityState === 'visible') refreshHorseGames();
+}, 20000);
+
+function horseGameDateLabel(gameId) {
+  const m = /^V75_(\d{4}-\d{2}-\d{2})/.exec(gameId || '');
+  if (!m) return gameId || '';
+  return new Date(m[1] + 'T12:00:00').toLocaleDateString('sv-SE', { weekday: 'short', day: 'numeric', month: 'short' });
+}
+function horseRowCount(legs) { return legs.reduce((n, l) => n * Math.max(1, (l.picks || []).length), 1); }
+// ATG's startTime has no timezone and is Swedish local time; showing the HH:MM straight from the
+// string avoids any device-timezone shift.
+function legStartLabel(leg) { return leg.start_time ? leg.start_time.slice(11, 16) : ''; }
+function legHasStarted(leg) { return !!leg.start_time && Date.now() >= new Date(leg.start_time).getTime(); }
+
+function renderHorses() {
+  const el = document.getElementById('horse-body');
+  if (!el || !canSeeHorses()) return;
+  const parts = [];
+  if (isAdminUser()) parts.push(horsePreview ? horsePreviewHtml() : horseUploadCardHtml());
+  if (horseLoadError) {
+    parts.push(`<div class="card"><div class="no-data"><div class="icon">⚠️</div><div>${esc(horseLoadError)}</div></div></div>`);
+  } else if (horseCoupons === null) {
+    parts.push(`<div class="card"><div class="loading-row">Laddar...</div></div>`);
+  } else if (!horseCoupons.length) {
+    parts.push(`<div class="card"><div class="no-data"><div class="icon">🐴</div><div>Inga V75-kuponger än.</div></div></div>`);
+  } else {
+    [...horseCoupons].sort((a, b) => (b.game_id || '').localeCompare(a.game_id || ''))
+      .forEach(c => parts.push(horseCouponCardHtml(c)));
+  }
+  el.innerHTML = parts.join('');
+}
+
+function horseUploadCardHtml() {
+  return `<div class="card">
+    <div class="card-header"><h2>🐴 Ladda upp V75-kupong</h2></div>
+    <div class="card-body"><div class="upload-zone">
+      <div class="icon">📸</div>
+      <div>Skärmdump av kupongen från ATG — AI:n läser av hästarna och du kan rätta innan du sparar.</div>
+      <input type="file" accept="image/*" id="horse-file" style="display:none" onchange="onHorseFileChosen(this)">
+      <div style="margin-top:12px;display:flex;gap:8px;justify-content:center;flex-wrap:wrap">
+        <button class="btn btn-primary" ${horseUploadBusy ? 'disabled' : ''} onclick="document.getElementById('horse-file').click()">${horseUploadBusy ? '⏳ Analyserar...' : '📤 Ladda upp kupong'}</button>
+        <button class="btn btn-outline" ${horseUploadBusy ? 'disabled' : ''} onclick="startHorseManualEntry()">✏️ Fyll i manuellt</button>
+      </div>
+      ${horseUploadStatus ? `<div style="margin-top:10px;font-size:12px">${esc(horseUploadStatus)}</div>` : ''}
+    </div></div>
+  </div>`;
+}
+
+async function requestHorsePreview(file) {
+  const s = getSession();
+  if (!s || horseUploadBusy) return;
+  horseUploadBusy = true;
+  horseUploadStatus = file ? 'Hämtar omgången från ATG och läser av kupongen... (kan ta en stund)' : 'Hämtar omgången från ATG...';
+  renderHorses();
+  const formData = new FormData();
+  formData.append('username', s.username);
+  if (file) formData.append('image', file);
+  try {
+    const r = await fetch('/api/horse/decode', { method: 'POST', body: formData });
+    let data = null;
+    try { data = await r.json(); } catch (e) { /* non-JSON, e.g. a proxy error page */ }
+    if (!data || data.status !== 'ok') {
+      horseUploadStatus = `Fel: ${(data && data.message) || 'servern svarade konstigt'}${data && data.ref ? ` (ref ${data.ref})` : ''}`;
+      return;
+    }
+    // Same as Stryktipset: uploading again for a game that already has a coupon replaces it.
+    const existing = (horseCoupons || []).find(c => c.game_id === data.game.id);
+    horsePreview = {
+      game: data.game,
+      legs: data.legs.map(l => ({ leg: l.leg, picks: [...l.picks] })),
+      imageUrl: file ? URL.createObjectURL(file) : null,
+      imageFile: file || null,
+      decode_error: data.decode_error || null,
+      model: data.model || null,
+      replaceId: existing ? existing.id : null,
+    };
+    horseUploadStatus = '';
+  } catch (e) {
+    horseUploadStatus = 'Kunde inte nå servern — kolla uppkopplingen och försök igen.';
+  } finally {
+    horseUploadBusy = false;
+    renderHorses();
+  }
+}
+function onHorseFileChosen(input) {
+  const file = input.files[0];
+  input.value = '';
+  if (file) requestHorsePreview(file);
+}
+function startHorseManualEntry() { requestHorsePreview(null); }
+
+function toggleHorsePick(legNum, number) {
+  if (!horsePreview) return;
+  const leg = horsePreview.legs.find(l => l.leg === legNum);
+  if (!leg) return;
+  const i = leg.picks.indexOf(number);
+  if (i === -1) leg.picks.push(number); else leg.picks.splice(i, 1);
+  leg.picks.sort((a, b) => a - b);
+  renderHorses();
+}
+
+function horsePreviewHtml() {
+  const p = horsePreview;
+  const allPicked = p.legs.every(l => l.picks.length);
+  const legsHtml = p.game.legs.map(gl => {
+    const picks = (p.legs.find(l => l.leg === gl.leg) || { picks: [] }).picks;
+    const chips = gl.starts.map(s => `<button type="button" class="horse-chip ${picks.includes(s.number) ? 'selected' : ''} ${s.scratched ? 'scratched' : ''}" onclick="toggleHorsePick(${gl.leg}, ${s.number})">
+        <span class="num">${s.number}</span><span class="name">${esc(s.horse)}</span>
+      </button>`).join('');
+    return `<div class="horse-leg">
+      <div class="horse-leg-head">
+        <span class="horse-leg-title">Avd ${gl.leg}</span>
+        <span class="horse-leg-sub">${picks.length} valda${gl.start_time ? ` · start ${esc(legStartLabel(gl))}` : ''}</span>
+      </div>
+      <div class="horse-chip-grid">${chips}</div>
+    </div>`;
+  }).join('');
+  return `<div class="card">
+    <div class="card-header">
+      <h2>🐴 V75 ${esc(horseGameDateLabel(p.game.id))}</h2>
+      <span class="matches-meta">${horseRowCount(p.legs)} rader</span>
+    </div>
+    ${p.decode_error ? `<div class="horse-warning">${esc(p.decode_error)}</div>` : ''}
+    ${p.imageUrl && !p.decode_error ? `<div class="horse-warning">Kolla att rätt hästar är markerade i varje avdelning — tryck för att ändra.</div>` : ''}
+    ${p.replaceId ? `<div class="horse-warning">Det finns redan en kupong för den här omgången — den ersätts när du sparar.</div>` : ''}
+    <div style="margin-top:8px">${legsHtml}</div>
+    <div class="form-actions">
+      <button class="btn btn-outline" onclick="cancelHorsePreview()">Avbryt</button>
+      <button class="btn btn-primary" ${horseSaving || !allPicked ? 'disabled' : ''} onclick="confirmHorsePreview()">${horseSaving ? '⏳ Sparar...' : '✓ Spara kupong'}</button>
+    </div>
+    ${p.imageUrl ? `<div style="padding:14px 16px;border-top:1px solid var(--border)">
+      <div style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.4px;margin-bottom:8px">Originalbild – jämför och rätta ovan</div>
+      <img src="${p.imageUrl}" alt="Uppladdad kupong" style="width:100%;border-radius:8px;border:1px solid var(--border);display:block">
+    </div>` : ''}
+  </div>`;
+}
+
+function cancelHorsePreview() {
+  if (horsePreview && horsePreview.imageUrl) URL.revokeObjectURL(horsePreview.imageUrl);
+  horsePreview = null;
+  renderHorses();
+}
+
+async function confirmHorsePreview() {
+  const s = getSession();
+  if (!s || !horsePreview || horseSaving) return;
+  horseSaving = true;
+  renderHorses();
+  const p = horsePreview;
+  try {
+    const payload = { username: s.username, game_id: p.game.id, legs: p.legs };
+    if (p.replaceId) payload.id = p.replaceId;
+    if (p.imageFile) payload.image_base64 = await fileToBase64(p.imageFile);
+    const r = await fetch('/api/horse/save', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+    });
+    const data = await r.json();
+    if (data.status !== 'ok') { alert('Kunde inte spara: ' + (data.message || 'okänt fel')); return; }
+    if (p.imageUrl) URL.revokeObjectURL(p.imageUrl);
+    horsePreview = null;
+    horseGames[p.game.id] = p.game;
+    await loadHorses();
+  } catch (e) {
+    alert('Kunde inte spara — kolla uppkopplingen och försök igen.');
+  } finally {
+    horseSaving = false;
+    renderHorses();
+  }
+}
+
+async function deleteHorseCoupon(id) {
+  const s = getSession();
+  if (!s || !confirm('Ta bort den här V75-kupongen?')) return;
+  try {
+    const r = await fetch('/api/horse/delete', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: s.username, id }),
+    });
+    const data = await r.json();
+    if (data.status !== 'ok') { alert('Kunde inte ta bort: ' + (data.message || 'okänt fel')); return; }
+    await loadHorses();
+  } catch (e) {
+    alert('Kunde inte ta bort — kolla uppkopplingen.');
+  }
+}
+
+// A leg is "rätt" once ATG has the race as decided and any of our picked horses won it.
+function horseCouponCardHtml(c) {
+  const game = horseGames[c.game_id];
+  let correct = 0, decided = 0;
+  const legsHtml = c.legs.map(l => {
+    const gl = game ? game.legs.find(x => x.leg === l.leg) : null;
+    const byNum = {};
+    (gl ? gl.starts : []).forEach(s => { byNum[s.number] = s; });
+    let cls = '', badge = '';
+    if (gl && gl.finished) {
+      decided++;
+      if (l.picks.some(n => gl.winners.includes(n))) {
+        correct++; cls = 'leg-correct'; badge = '<span class="match-badge badge-correct">Rätt</span>';
+      } else {
+        cls = 'leg-wrong'; badge = '<span class="match-badge badge-incorrect">Fel</span>';
+      }
+    } else if (gl) {
+      badge = legHasStarted(gl)
+        ? '<span class="match-badge badge-live">Pågår</span>'
+        : `<span class="match-badge badge-pending">Start ${esc(legStartLabel(gl))}</span>`;
+    }
+    const pills = l.picks.map(n => {
+      const s = byNum[n];
+      const pc = gl && gl.winners.includes(n) ? 'winner' : (s && s.scratched ? 'scratched' : '');
+      return `<span class="horse-pick ${pc}" title="${esc(s ? s.horse : '')}">${n}</span>`;
+    }).join('');
+    const spik = l.picks.length === 1 && byNum[l.picks[0]] ? ` · ${esc(byNum[l.picks[0]].horse)}` : '';
+    const winnerInfo = gl && gl.finished && gl.winners.length
+      ? `<div class="horse-leg-sub">Vinnare: ${gl.winners.map(n => `${n} ${esc(byNum[n] ? byNum[n].horse : '')}`).join(', ')}</div>`
+      : '';
+    return `<div class="horse-leg ${cls}">
+      <div class="horse-leg-head"><span class="horse-leg-title">Avd ${l.leg}${spik}</span>${badge}</div>
+      <div class="horse-picks">${pills}</div>
+      ${winnerInfo}
+    </div>`;
+  }).join('');
+  const total = c.legs.length;
+  return `<div class="summary-bar">
+      <div class="summary-item"><div class="label">Rätt</div><div class="value positive">${correct}</div></div>
+      <div class="summary-item"><div class="label">Fel</div><div class="value negative">${decided - correct}</div></div>
+      <div class="summary-item"><div class="label">Kvar</div><div class="value">${total - decided}</div></div>
+    </div>
+    <div class="card">
+      <div class="card-header">
+        <div style="min-width:0">
+          <h2>🐴 V75 ${esc(horseGameDateLabel(c.game_id))}${decided === total ? ` — ${correct} rätt` : ''}</h2>
+          <div class="week-card-sub">Uppladdad av ${esc(c.uploaded_by || '')} · ${horseRowCount(c.legs)} rader${game ? '' : ' · hämtar från ATG...'}</div>
+        </div>
+        ${isAdminUser() ? `<button class="btn-delete" onclick="deleteHorseCoupon('${esc(c.id)}')">🗑</button>` : ''}
+      </div>
+      ${legsHtml}
+      ${c.has_image ? `<details style="padding:10px 16px;border-top:1px solid var(--border)">
+        <summary style="font-size:12px;color:var(--muted);cursor:pointer">Originalbild</summary>
+        <img src="/api/coupon/image/${esc(c.id)}" alt="Kupong" loading="lazy" style="width:100%;margin-top:8px;border-radius:8px;border:1px solid var(--border);display:block">
+      </details>` : ''}
+    </div>`;
 }
 
 // ── CLOSE ON BACKDROP ──

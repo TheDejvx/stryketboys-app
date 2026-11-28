@@ -1692,6 +1692,267 @@ def coupon_image(week_id):
     return Response(img_bytes, mimetype=mime_type)
 
 
+# ── HÄSTARNA (V75) ──
+# A separate V75 coupon tracker, visible only to HORSE_VIEWERS and uploadable only by an admin.
+# Data lives in its own document (stryk_horses / horse_data.json), never in stryk_state: that one
+# is overwritten wholesale by every client /api/save, and its contents go out to every viewer via
+# /api/data — neither of which should touch or expose these coupons.
+# Live data comes from ATG's public (undocumented) racinginfo API, fetched server-side and cached.
+# Verified against a real V75 on 2026-11-28: /products/V75 lists the open/ongoing game ids, and
+# /games/<id> has the 7 legs in order with every start's number, horse, driver, scratched flag,
+# vinnare odds (hundredths: 2009 = 20.09) and, once a leg is decided, result.place.
+HORSE_VIEWERS = ('david', 'tommy')
+HORSE_DATA_FILE = os.path.join(os.path.dirname(__file__), 'horse_data.json')
+ATG_API = 'https://www.atg.se/services/racinginfo/v1/api'
+V75_GAME_ID_RE = re.compile(r'^V75_\d{4}-\d{2}-\d{2}_\d+_\d+$')
+V75_LEGS = 7
+_atg_cache = {}  # path -> (fetched_at_monotonic, json)
+
+def load_horse_data():
+    db = get_db()
+    if db is not None:
+        doc = db.stryk_horses.find_one({'_id': 'current'})
+        if doc:
+            doc.pop('_id')
+            doc.setdefault('coupons', [])
+            return doc
+        return {'coupons': []}
+    if os.path.exists(HORSE_DATA_FILE):
+        with open(HORSE_DATA_FILE, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        data.setdefault('coupons', [])
+        return data
+    return {'coupons': []}
+
+def save_horse_data(data):
+    db = get_db()
+    if db is not None:
+        db.stryk_horses.replace_one({'_id': 'current'}, {'_id': 'current', **data}, upsert=True)
+    else:
+        with open(HORSE_DATA_FILE, 'w', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+
+def _is_horse_viewer(username):
+    # Same client-trusted-username model as the rest of the app (see 'Edit-lock' in CLAUDE.md).
+    return (username or '').strip().lower() in HORSE_VIEWERS
+
+def atg_get(path, max_age):
+    hit = _atg_cache.get(path)
+    if hit and time.monotonic() - hit[0] < max_age:
+        return hit[1]
+    import requests as req
+    r = req.get(ATG_API + path, headers={'User-Agent': 'Mozilla/5.0 (StryketBoys)', 'Accept': 'application/json'}, timeout=15)
+    r.raise_for_status()
+    data = r.json()
+    _atg_cache[path] = (time.monotonic(), data)
+    return data
+
+def trim_v75_game(game):
+    """The raw game is ~300KB; the UI only needs this. Legs are numbered by their position in
+    the game (avdelning 1-7), not by the race number on the day's card."""
+    legs = []
+    for i, race in enumerate(game.get('races') or [], start=1):
+        starts = []
+        for s in race.get('starts') or []:
+            pools = s.get('pools') or {}
+            driver = s.get('driver') or {}
+            starts.append({
+                'number': s.get('number'),
+                'horse': (s.get('horse') or {}).get('name') or '',
+                'driver': ' '.join(x for x in (driver.get('firstName'), driver.get('lastName')) if x),
+                'scratched': bool(s.get('scratched')),
+                'place': (s.get('result') or {}).get('place'),
+                'odds': (pools.get('vinnare') or {}).get('odds'),
+                'bet_distribution': (pools.get('V75') or {}).get('betDistribution'),
+            })
+        finished = race.get('status') == 'results'
+        legs.append({
+            'leg': i,
+            'name': race.get('name') or '',
+            'start_time': race.get('startTime'),
+            'status': race.get('status'),
+            'finished': finished,
+            'winners': [s['number'] for s in starts if finished and s['place'] == 1],
+            'starts': starts,
+        })
+    return {'id': game.get('id'), 'status': game.get('status'), 'legs': legs}
+
+def get_v75_game(game_id):
+    """Trimmed game, cached: 20s while anything is still running, a day once fully decided."""
+    path = f'/games/{game_id}'
+    hit = _atg_cache.get(path)
+    max_age = 86400 if hit and hit[1].get('status') == 'results' else 20
+    return trim_v75_game(atg_get(path, max_age))
+
+def current_v75_game_id():
+    prod = atg_get('/products/V75', 300)
+    upcoming = prod.get('upcoming') or []
+    return upcoming[0].get('id') if upcoming else None
+
+def build_v75_prompt(game):
+    lines = []
+    for leg in game['legs']:
+        horses = ', '.join(f"{s['number']} {s['horse']}" for s in leg['starts'])
+        lines.append(f"Avd {leg['leg']}: {horses}")
+    starters = '\n'.join(lines)
+    return f"""This image is a screenshot of a Swedish V75 horse racing coupon from ATG. It has {V75_LEGS} legs ("avdelningar", labelled Avd 1 to Avd {V75_LEGS}).
+For every leg, work out exactly which horses (by start number) are selected on the coupon. Selections may be shown as a list of numbers next to each leg, or as a grid of numbers where the selected ones are highlighted or filled in. If a leg shows that every horse is selected (for example the word "Alla"), answer ALLA for that leg.
+
+For reference, these are the starters in each leg today (start number and horse name):
+{starters}
+
+Go leg by leg, in order. For each leg write one short line describing what you see, then immediately on the next line write exactly:
+AVD <leg number> | <selected start numbers separated by commas, or ALLA>
+Output exactly {V75_LEGS} AVD lines, one per leg."""
+
+V75_LINE_RE = re.compile(r'^\s*\**\s*AVD\s*(\d+)\s*\**\s*\|\s*(.+?)\s*$', re.IGNORECASE | re.MULTILINE)
+
+def parse_v75_analysis(text, game):
+    valid = {leg['leg']: {s['number'] for s in leg['starts']} for leg in game['legs']}
+    runners = {leg['leg']: [s['number'] for s in leg['starts'] if not s['scratched']] for leg in game['legs']}
+    picks = {}
+    for m in V75_LINE_RE.finditer(text):
+        leg = int(m.group(1))
+        if leg not in valid or leg in picks:
+            continue
+        value = m.group(2)
+        if 'ALLA' in value.upper():
+            picks[leg] = sorted(runners[leg])
+        else:
+            picks[leg] = sorted({int(n) for n in re.findall(r'\d+', value) if int(n) in valid[leg]})
+    return [{'leg': leg['leg'], 'picks': picks.get(leg['leg'], [])} for leg in game['legs']]
+
+@app.route('/api/horse/coupons')
+def horse_coupons():
+    if not _is_horse_viewer(request.args.get('username')):
+        return jsonify({'status': 'error', 'message': 'Forbidden'}), 403
+    return jsonify({'status': 'ok', 'coupons': load_horse_data().get('coupons', [])})
+
+@app.route('/api/horse/game/<game_id>')
+def horse_game(game_id):
+    if not _is_horse_viewer(request.args.get('username')):
+        return jsonify({'status': 'error', 'message': 'Forbidden'}), 403
+    if not V75_GAME_ID_RE.match(game_id):
+        return jsonify({'status': 'error', 'message': 'Ogiltigt spel-id'}), 400
+    try:
+        return jsonify({'status': 'ok', 'game': get_v75_game(game_id)})
+    except Exception as e:
+        print(f'horse_game: ATG fetch failed for {game_id}: {e}')
+        return jsonify({'status': 'error', 'message': 'Kunde inte hämta från ATG just nu'}), 502
+
+@app.route('/api/horse/decode', methods=['POST'])
+def horse_decode():
+    """Prepares an editable V75 coupon preview for the current V75 game. With an image, Gemini
+    reads the picks; without one (or if decoding fails) the preview comes back with no picks for
+    manual entry — the start lists come from ATG either way, so manual entry is just tapping."""
+    ref = secrets.token_hex(3)
+    log_prefix = f'horse_decode [{ref}]'
+    requester, _ = _require_admin(request.form.get('username'))
+    if not requester:
+        return jsonify({'status': 'error', 'message': 'Forbidden'}), 403
+    try:
+        game_id = current_v75_game_id()
+        if not game_id:
+            return jsonify({'status': 'error', 'message': 'Hittade ingen öppen V75-omgång hos ATG.'}), 404
+        game = get_v75_game(game_id)
+    except Exception as e:
+        print(f'{log_prefix}: ATG fetch failed: {e}')
+        return jsonify({'status': 'error', 'message': 'Kunde inte hämta V75-omgången från ATG just nu.', 'ref': ref}), 502
+
+    empty_legs = [{'leg': leg['leg'], 'picks': []} for leg in game['legs']]
+    result = {'status': 'ok', 'game': game, 'legs': empty_legs, 'ref': ref}
+    img = request.files.get('image')
+    if not img:
+        return jsonify(result)
+
+    client = get_gemini()
+    if client is None:
+        result['decode_error'] = 'Servern saknar AI-nyckel — fyll i manuellt.'
+        return jsonify(result)
+    img_bytes = img.read()
+    try:
+        from google.genai import types as genai_types
+        resp, used_model = _generate_content_with_retry(
+            client,
+            log_prefix=log_prefix,
+            contents=[build_v75_prompt(game), genai_types.Part.from_bytes(data=img_bytes, mime_type=img.mimetype or 'image/jpeg')],
+        )
+        text = resp.text or ''
+        print(f'--- {log_prefix} raw analysis ({used_model}) ---')
+        print(text)
+        print(f'--- {log_prefix} end raw analysis ---')
+        legs = parse_v75_analysis(text, game)
+        if not any(leg['picks'] for leg in legs):
+            result['decode_error'] = 'AI:n hittade inga valda hästar — fyll i manuellt.'
+        else:
+            result['legs'] = legs
+            result['model'] = used_model
+    except DecodeModelsFailed as e:
+        print(f'{log_prefix}: all models failed: {e}')
+        result['decode_error'] = 'AI-tolkningen är överbelastad just nu — fyll i manuellt eller försök igen.'
+    except Exception as e:
+        print(f'{log_prefix}: decode failed: {type(e).__name__}: {e}')
+        result['decode_error'] = 'AI-tolkningen misslyckades — fyll i manuellt.'
+    return jsonify(result)
+
+@app.route('/api/horse/save', methods=['POST'])
+def horse_save():
+    payload = request.json or {}
+    requester, _ = _require_admin(payload.get('username'))
+    if not requester:
+        return jsonify({'status': 'error', 'message': 'Forbidden'}), 403
+    game_id = payload.get('game_id') or ''
+    if not V75_GAME_ID_RE.match(game_id):
+        return jsonify({'status': 'error', 'message': 'Ogiltigt spel-id'}), 400
+    legs = []
+    for leg in payload.get('legs') or []:
+        try:
+            legs.append({'leg': int(leg.get('leg')), 'picks': sorted({int(n) for n in leg.get('picks') or []})})
+        except (TypeError, ValueError):
+            return jsonify({'status': 'error', 'message': 'Ogiltiga hästval'}), 400
+    if len(legs) != V75_LEGS or any(not leg['picks'] for leg in legs):
+        return jsonify({'status': 'error', 'message': f'Välj minst en häst i alla {V75_LEGS} avdelningar.'}), 400
+
+    data = load_horse_data()
+    coupons = data['coupons']
+    coupon_id = payload.get('id') or f'horse-{secrets.token_hex(6)}'
+    idx = next((i for i, c in enumerate(coupons) if c.get('id') == coupon_id), None)
+    has_image = coupons[idx].get('has_image', False) if idx is not None else False
+    if payload.get('image_base64'):
+        try:
+            store_coupon_image(coupon_id, base64.b64decode(payload['image_base64']))
+            has_image = True
+        except Exception as e:
+            print(f'horse_save: failed to store image ({e})')
+    coupon = {
+        'id': coupon_id,
+        'game_id': game_id,
+        'legs': legs,
+        'uploaded_by': requester.get('display_name') or requester.get('username'),
+        'has_image': has_image,
+        'created_at': datetime.now(timezone.utc).isoformat(),
+    }
+    if idx is None:
+        coupons.append(coupon)
+    else:
+        coupons[idx] = coupon
+    save_horse_data(data)
+    return jsonify({'status': 'ok', 'coupon': coupon})
+
+@app.route('/api/horse/delete', methods=['POST'])
+def horse_delete():
+    payload = request.json or {}
+    requester, _ = _require_admin(payload.get('username'))
+    if not requester:
+        return jsonify({'status': 'error', 'message': 'Forbidden'}), 403
+    coupon_id = payload.get('id')
+    data = load_horse_data()
+    data['coupons'] = [c for c in data['coupons'] if c.get('id') != coupon_id]
+    save_horse_data(data)
+    delete_coupon_image(coupon_id)
+    return jsonify({'status': 'ok'})
+
+
 # ── ROUTES ──
 
 @app.route('/')
@@ -1727,7 +1988,9 @@ def save():
             prior = existing_users.get(u.get('username'))
             if not prior:
                 continue
-            for field in ('password_hash', 'push_subscriptions', 'goal_notifications_enabled'):
+            # last_active is also stripped by public_data() (admin-only), so it needs the same
+            # protection — without it every ordinary save erased everyone's "Senast i appen".
+            for field in ('password_hash', 'push_subscriptions', 'goal_notifications_enabled', 'last_active'):
                 if field not in u and field in prior:
                     u[field] = prior[field]
         save_data(data)
