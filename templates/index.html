@@ -2442,6 +2442,13 @@ function horseGameDateLabel(gameId) {
   if (!m) return gameId || '';
   return new Date(m[1] + 'T12:00:00').toLocaleDateString('sv-SE', { weekday: 'short', day: 'numeric', month: 'short' });
 }
+// Settled vinnare odds once the race is run (final_odds, already a decimal like 20.09), else the
+// live pool odds (hundredths: 2009). Swedish decimal comma, as on ATG.
+function formatHorseOdds(start) {
+  if (!start) return '';
+  const value = start.final_odds != null ? Number(start.final_odds) : (start.odds != null ? start.odds / 100 : null);
+  return value && isFinite(value) ? value.toFixed(2).replace('.', ',') : '';
+}
 function horseRowCount(legs) { return legs.reduce((n, l) => n * Math.max(1, (l.picks || []).length), 1); }
 // ATG's startTime has no timezone and is Swedish local time; showing the HH:MM straight from the
 // string avoids any device-timezone shift.
@@ -2647,7 +2654,10 @@ function horseCouponCardHtml(c) {
     }).join('');
     const spik = l.picks.length === 1 && byNum[l.picks[0]] ? ` · ${esc(byNum[l.picks[0]].horse)}` : '';
     const winnerInfo = gl && gl.finished && gl.winners.length
-      ? `<div class="horse-leg-sub">Vinnare: ${gl.winners.map(n => `${n} ${esc(byNum[n] ? byNum[n].horse : '')}`).join(', ')}</div>`
+      ? `<div class="horse-leg-sub">Vinnare: ${gl.winners.map(n => {
+          const odds = formatHorseOdds(byNum[n]);
+          return `${n} ${esc(byNum[n] ? byNum[n].horse : '')}${odds ? ` · <b>${odds}</b> i odds` : ''}`;
+        }).join(', ')}</div>`
       : '';
     return `<div class="horse-leg ${cls}">
       <div class="horse-leg-head"><span class="horse-leg-title">Avd ${l.leg}${spik}</span>${badge}</div>
