@@ -1,5 +1,5 @@
-from flask import Flask, render_template, jsonify, request, Response
-import json, os, re, secrets, threading, time, base64, io
+from flask import Flask, render_template, jsonify, request, Response, g
+import json, os, re, secrets, threading, time, base64, io, hashlib
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 from difflib import SequenceMatcher
@@ -1297,6 +1297,10 @@ def _decode_error(ref, code, message, status=500, detail=None):
 def decode_coupon():
     ref = secrets.token_hex(3)
     log_prefix = f'decode_coupon [{ref}]'
+    # Login required: each decode spends Gemini quota, and uploading already needs a login in the UI.
+    uploader_user, _ = _require_login()
+    if not uploader_user:
+        return _auth_error()
     client = get_gemini()
     if client is None:
         return _decode_error(ref, 'NO-KEY', 'Servern saknar AI-nyckel.')
@@ -1306,8 +1310,7 @@ def decode_coupon():
     img = request.files['image']
     img_bytes = img.read()
     media_type = img.mimetype or 'image/jpeg'
-    uploader = request.form.get('username') or '?'
-    print(f'{log_prefix}: start — user={uploader}, {len(img_bytes)} bytes, {media_type}')
+    print(f'{log_prefix}: start — user={uploader_user["username"]}, {len(img_bytes)} bytes, {media_type}')
 
     try:
         pil_img = Image.open(io.BytesIO(img_bytes))
@@ -1403,7 +1406,13 @@ def decode_coupon():
 @app.route('/api/coupon/save', methods=['POST'])
 def save_coupon():
     payload = request.json or {}
-    data = load_data()
+    requester, data = _require_login()
+    if not requester:
+        return _auth_error()
+    # Only an admin may credit the coupon to someone else (the upload-on-behalf dropdown);
+    # everyone else's uploads are always attributed to themselves, whatever the payload says.
+    if not requester.get('is_admin'):
+        payload['uploaded_by'] = requester.get('display_name') or requester.get('username')
     weeks = data.setdefault('weeks', [])
 
     product = payload.get('product', 'stryktipset')
@@ -1461,17 +1470,15 @@ def vapid_public_key():
 
 @app.route('/api/push/test', methods=['POST'])
 def push_test():
-    """Manual one-off test send — same broadcast_push() path as real notifications, but scoped to
-    a single user (`username` in the payload) rather than the whole group. Used to confirm actual
-    delivery end-to-end after the service-worker-scope bug fix (see CLAUDE.md)."""
+    """Manual one-off test send — same broadcast_push() path as real notifications, but only ever
+    to the logged-in user themselves. Used to confirm actual delivery end-to-end after the
+    service-worker-scope bug fix (see CLAUDE.md)."""
     payload = request.json or {}
-    username = payload.get('username')
     title = payload.get('title') or 'Testnotis'
     body = payload.get('body') or 'Om du ser detta funkar push-notiser! 🎉'
-    data = load_data()
-    user = find_user(data, username)
+    user, data = _require_login()
     if not user:
-        return jsonify({'status': 'error', 'message': 'Unknown user'}), 404
+        return _auth_error()
     if broadcast_push({'users': [user]}, title=title, body=body, tag='test-push', log_data=data):
         for u in data.get('users', []):
             if u.get('username') == user.get('username'):
@@ -1479,22 +1486,111 @@ def push_test():
     save_data(data)  # always, not just on a dropped subscription — the push-log entry needs saving too
     return jsonify({'status': 'ok'})
 
-def _require_admin(username):
-    """Same trust level as the rest of this friend-app's session model (see 'Edit-lock' in
-    CLAUDE.md) — not cryptographic auth, just checking the stored is_admin flag server-side
-    rather than trusting a client-sent claim outright. Returns the requesting user's own record
-    (so callers get the real data, not just a bool) or None if not admin."""
+# ── AUTH ──
+# Signed bearer tokens. Before this, every endpoint trusted a `username` the client simply sent
+# along — so anyone who had the app's URL (no password, no login) could read the horse coupons as
+# "tommy", use every admin tool as "david" (including resetting passwords), or overwrite the whole
+# database through /api/save. Now /api/login (and /api/change-password) hand out a token signed
+# with a server-side secret; every endpoint that writes or is restricted takes the user from that
+# token and ignores whatever username the request claims.
+# The token carries a fingerprint of the user's password hash, so changing or resetting a
+# password invalidates every token issued before it — a reset really does lock the old session out.
+AUTH_TOKEN_MAX_AGE = 60 * 60 * 24 * 60  # 60 days; the client drops its session after 30 anyway
+AUTH_SECRET_FILE = os.path.join(os.path.dirname(__file__), 'auth_secret.txt')
+_auth_serializer = None
+
+def _auth_secret():
+    """AUTH_SECRET env var if set; otherwise generated once and stored in Mongo (stryk_meta), so
+    it survives redeploys without anyone having to create or paste a secret anywhere. Returns
+    (secret, durable) — durable=False for the local-file fallback, which isn't cached so a
+    Mongo connection that comes back later still wins."""
+    env = os.environ.get('AUTH_SECRET')
+    if env:
+        return env, True
+    db = get_db()
+    if db is not None:
+        doc = db.stryk_meta.find_one({'_id': 'auth_secret'})
+        if doc:
+            return doc['value'], True
+        value = secrets.token_hex(32)
+        try:
+            db.stryk_meta.insert_one({'_id': 'auth_secret', 'value': value})
+        except Exception:
+            # Another request created it first — use whichever one got stored.
+            doc = db.stryk_meta.find_one({'_id': 'auth_secret'})
+            if doc:
+                return doc['value'], True
+            return value, False  # couldn't store it — don't cache a secret that won't survive
+        return value, True
+    if os.path.exists(AUTH_SECRET_FILE):
+        with open(AUTH_SECRET_FILE, 'r', encoding='utf-8') as f:
+            return f.read().strip(), False
+    value = secrets.token_hex(32)
+    with open(AUTH_SECRET_FILE, 'w', encoding='utf-8') as f:
+        f.write(value)
+    return value, False
+
+def _serializer():
+    global _auth_serializer
+    if _auth_serializer is not None:
+        return _auth_serializer
+    from itsdangerous import URLSafeTimedSerializer
+    secret, durable = _auth_secret()
+    serializer = URLSafeTimedSerializer(secret, salt='stryk-auth')
+    if durable:
+        _auth_serializer = serializer
+    return serializer
+
+def _password_fingerprint(user):
+    return hashlib.sha256((user.get('password_hash') or '').encode('utf-8')).hexdigest()[:16]
+
+def issue_token(user):
+    return _serializer().dumps({'u': user['username'], 'pf': _password_fingerprint(user)})
+
+def _authed_user(data):
+    """The user this request's `Authorization: Bearer <token>` belongs to, or None. Also None
+    while the account still has must_change_password — the seed password alone never gets a
+    working session."""
+    from itsdangerous import BadSignature
+    header = request.headers.get('Authorization', '')
+    if not header.startswith('Bearer '):
+        return None
+    try:
+        payload = _serializer().loads(header[7:].strip(), max_age=AUTH_TOKEN_MAX_AGE)
+    except BadSignature:  # also covers SignatureExpired
+        return None
+    user = find_user(data, payload.get('u'))
+    if not user or payload.get('pf') != _password_fingerprint(user) or user.get('must_change_password'):
+        return None
+    return user
+
+def _require_login():
+    """(user, data). user is None without a valid token — and g.auth_status says why, for
+    _auth_error()."""
     data = load_data()
-    user = find_user(data, username)
-    if not user or not user.get('is_admin'):
+    user = _authed_user(data)
+    g.auth_status = 401 if user is None else None
+    return user, data
+
+def _require_admin():
+    user, data = _require_login()
+    if user is not None and not user.get('is_admin'):
+        g.auth_status = 403
         return None, data
     return user, data
 
+def _auth_error():
+    """401 = no/invalid/expired token — the client clears its session and asks for a login.
+    403 = a valid login that just isn't allowed to do this."""
+    if getattr(g, 'auth_status', 401) == 403:
+        return jsonify({'status': 'error', 'error_code': 'FORBIDDEN', 'message': 'Du har inte behörighet till det här.'}), 403
+    return jsonify({'status': 'error', 'error_code': 'AUTH', 'message': 'Du behöver logga in igen.'}), 401
+
 @app.route('/api/admin/overview')
 def admin_overview():
-    requester, data = _require_admin(request.args.get('username'))
+    requester, data = _require_admin()
     if not requester:
-        return jsonify({'status': 'error', 'message': 'Forbidden'}), 403
+        return _auth_error()
     users = [{
         'username': u.get('username'),
         'display_name': u.get('display_name'),
@@ -1513,16 +1609,12 @@ def admin_overview():
 @app.route('/api/activity-ping', methods=['POST'])
 def activity_ping():
     """Stamps user.last_active (UTC ISO) — unlike last_login, which only updates on an actual
-    login, this fires every time the app is opened or comes back to the foreground, logged in or
-    not (see pingActivity() in templates/index.html), so the Admin tab can show real recent usage
-    rather than just whoever last typed their password. Same trust level as the rest of this
-    friend-app's session model (see 'Edit-lock' in CLAUDE.md) — the client-supplied username is
-    taken at face value, same as every other endpoint here; nothing sensitive hinges on it."""
-    payload = request.json or {}
-    data = load_data()
-    user = find_user(data, payload.get('username'))
+    login, this fires every time the app is opened or comes back to the foreground (see
+    pingActivity() in templates/index.html), so the Admin tab can show real recent usage rather
+    than just whoever last typed their password. The user comes from the session token."""
+    user, data = _require_login()
     if not user:
-        return jsonify({'status': 'error', 'message': 'Unknown user'}), 404
+        return _auth_error()
     user['last_active'] = datetime.now(timezone.utc).isoformat()
     save_data(data)
     return jsonify({'status': 'ok'})
@@ -1533,9 +1625,9 @@ def admin_goal_notifications():
     person's standing preference, not composing a one-off message to a chosen audience, so a
     simple one-username-at-a-time call maps directly onto a checkbox list in the admin UI."""
     payload = request.json or {}
-    requester, data = _require_admin(payload.get('username'))
+    requester, data = _require_admin()
     if not requester:
-        return jsonify({'status': 'error', 'message': 'Forbidden'}), 403
+        return _auth_error()
     target = find_user(data, payload.get('target_username'))
     if not target:
         return jsonify({'status': 'error', 'message': 'Unknown user'}), 404
@@ -1551,9 +1643,9 @@ def admin_set_uploader_turn():
     kupong button before it had a disabled/loading state — see CLAUDE.md). No way to fix a
     pointer that's drifted without this."""
     payload = request.json or {}
-    requester, data = _require_admin(payload.get('username'))
+    requester, data = _require_admin()
     if not requester:
-        return jsonify({'status': 'error', 'message': 'Forbidden'}), 403
+        return _auth_error()
     rotation = data.get('uploader_rotation') or []
     target_username = (payload.get('target_username') or '').strip().lower()
     try:
@@ -1580,9 +1672,9 @@ def admin_swap_uploader_turn():
     is done) swaps them right back, since a swap is its own inverse — no separate 'undo' endpoint
     needed."""
     payload = request.json or {}
-    requester, data = _require_admin(payload.get('username'))
+    requester, data = _require_admin()
     if not requester:
-        return jsonify({'status': 'error', 'message': 'Forbidden'}), 403
+        return _auth_error()
     rotation = data.get('uploader_rotation') or []
     user_a = (payload.get('user_a') or '').strip().lower()
     user_b = (payload.get('user_b') or '').strip().lower()
@@ -1607,9 +1699,9 @@ def admin_reset_password():
     always a temporary one the person is nudged to replace with something only they know on their
     next login — not a permanent shared secret sitting in chat history."""
     payload = request.json or {}
-    requester, data = _require_admin(payload.get('username'))
+    requester, data = _require_admin()
     if not requester:
-        return jsonify({'status': 'error', 'message': 'Forbidden'}), 403
+        return _auth_error()
     target = find_user(data, payload.get('target_username'))
     if not target:
         return jsonify({'status': 'error', 'message': 'Okänd användare'}), 404
@@ -1624,9 +1716,9 @@ def admin_reset_password():
 @app.route('/api/admin/push-broadcast', methods=['POST'])
 def admin_push_broadcast():
     payload = request.json or {}
-    requester, data = _require_admin(payload.get('username'))
+    requester, data = _require_admin()
     if not requester:
-        return jsonify({'status': 'error', 'message': 'Forbidden'}), 403
+        return _auth_error()
     title = (payload.get('title') or '').strip()
     body = (payload.get('body') or '').strip()
     if not title or not body:
@@ -1661,6 +1753,10 @@ def push_debug():
 
 @app.route('/api/push/subscribe', methods=['POST'])
 def push_subscribe():
+    # Deliberately still open (no token): ensurePushSubscription() also repairs subscriptions on
+    # devices whose login has expired, using the stryk_push_identity marker. The worst anyone can
+    # do here is make their own browser receive the group's notifications, which hold nothing
+    # beyond what the public Kupong tab already shows.
     payload = request.json or {}
     username = payload.get('username')
     subscription = payload.get('subscription')
@@ -1683,6 +1779,9 @@ def push_subscribe():
 @app.route('/api/coupon/image/<week_id>', methods=['GET', 'DELETE'])
 def coupon_image(week_id):
     if request.method == 'DELETE':
+        user, _ = _require_login()
+        if not user:
+            return _auth_error()
         delete_coupon_image(week_id)
         return jsonify({'status': 'ok'})
     result = get_coupon_image(week_id)
@@ -1732,9 +1831,12 @@ def save_horse_data(data):
         with open(HORSE_DATA_FILE, 'w', encoding='utf-8') as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
 
-def _is_horse_viewer(username):
-    # Same client-trusted-username model as the rest of the app (see 'Edit-lock' in CLAUDE.md).
-    return (username or '').strip().lower() in HORSE_VIEWERS
+def _require_horse_viewer():
+    user, _ = _require_login()
+    if user is not None and user.get('username', '').lower() not in HORSE_VIEWERS:
+        g.auth_status = 403
+        return None
+    return user
 
 def atg_get(path, max_age):
     hit = _atg_cache.get(path)
@@ -1824,14 +1926,14 @@ def parse_v75_analysis(text, game):
 
 @app.route('/api/horse/coupons')
 def horse_coupons():
-    if not _is_horse_viewer(request.args.get('username')):
-        return jsonify({'status': 'error', 'message': 'Forbidden'}), 403
+    if not _require_horse_viewer():
+        return _auth_error()
     return jsonify({'status': 'ok', 'coupons': load_horse_data().get('coupons', [])})
 
 @app.route('/api/horse/game/<game_id>')
 def horse_game(game_id):
-    if not _is_horse_viewer(request.args.get('username')):
-        return jsonify({'status': 'error', 'message': 'Forbidden'}), 403
+    if not _require_horse_viewer():
+        return _auth_error()
     if not V75_GAME_ID_RE.match(game_id):
         return jsonify({'status': 'error', 'message': 'Ogiltigt spel-id'}), 400
     try:
@@ -1847,9 +1949,9 @@ def horse_decode():
     manual entry — the start lists come from ATG either way, so manual entry is just tapping."""
     ref = secrets.token_hex(3)
     log_prefix = f'horse_decode [{ref}]'
-    requester, _ = _require_admin(request.form.get('username'))
+    requester, _ = _require_admin()
     if not requester:
-        return jsonify({'status': 'error', 'message': 'Forbidden'}), 403
+        return _auth_error()
     try:
         game_id = current_v75_game_id()
         if not game_id:
@@ -1898,9 +2000,9 @@ def horse_decode():
 @app.route('/api/horse/save', methods=['POST'])
 def horse_save():
     payload = request.json or {}
-    requester, _ = _require_admin(payload.get('username'))
+    requester, _ = _require_admin()
     if not requester:
-        return jsonify({'status': 'error', 'message': 'Forbidden'}), 403
+        return _auth_error()
     game_id = payload.get('game_id') or ''
     if not V75_GAME_ID_RE.match(game_id):
         return jsonify({'status': 'error', 'message': 'Ogiltigt spel-id'}), 400
@@ -1942,9 +2044,9 @@ def horse_save():
 @app.route('/api/horse/delete', methods=['POST'])
 def horse_delete():
     payload = request.json or {}
-    requester, _ = _require_admin(payload.get('username'))
+    requester, _ = _require_admin()
     if not requester:
-        return jsonify({'status': 'error', 'message': 'Forbidden'}), 403
+        return _auth_error()
     coupon_id = payload.get('id')
     data = load_horse_data()
     data['coupons'] = [c for c in data['coupons'] if c.get('id') != coupon_id]
@@ -1966,33 +2068,19 @@ def get_data():
 @app.route('/api/save', methods=['POST'])
 def save():
     try:
+        requester, existing = _require_login()
+        if not requester:
+            return _auth_error()
         data = request.json
-        # Never let a client-supplied blob overwrite a field it structurally never had in the
-        # first place. public_data() (the shape GET /api/data actually sends the client) strips
-        # password_hash, push_subscriptions and goal_notifications_enabled before the client ever
-        # sees them — so state.users on every browser is permanently missing all three, and every
-        # ordinary /api/save call (this is not a rare path: any settled_result tap, any coupon
-        # save's saveDataDebounced(), etc. hits it) was blindly overwriting data['users'] wholesale
-        # with that incomplete copy, silently erasing push_subscriptions and
-        # goal_notifications_enabled for every user on every such save. Real symptom that surfaced
-        # this: David's goal-notification toggle looking like it needed "reactivating" every
-        # week — it wasn't drifting back off on its own, this endpoint was deleting it outright on
-        # the very next unrelated save. Very likely a real contributor to the repeated
-        # push-subscription flakiness chased at length elsewhere in this file's history too — the
-        # subscription was probably never going stale browser/push-service-side nearly as often as
-        # it looked. Merge in the existing stored value for any of these three fields the incoming
-        # payload doesn't include, same pattern as the pre-existing password_hash-only merge below.
-        existing = load_data()
-        existing_users = {u['username']: u for u in existing.get('users', [])}
-        for u in data.get('users', []):
-            prior = existing_users.get(u.get('username'))
-            if not prior:
-                continue
-            # last_active is also stripped by public_data() (admin-only), so it needs the same
-            # protection — without it every ordinary save erased everyone's "Senast i appen".
-            for field in ('password_hash', 'push_subscriptions', 'goal_notifications_enabled', 'last_active'):
-                if field not in u and field in prior:
-                    u[field] = prior[field]
+        if not isinstance(data, dict):
+            return jsonify({'status': 'error', 'message': 'Ogiltig data'}), 400
+        # The user records are always the server's own copy, never the client's. The client only
+        # ever gets a stripped-down view of them (public_data()), so writing its copy back used to
+        # silently erase server-only fields on every ordinary save (push_subscriptions,
+        # goal_notifications_enabled and last_active were each lost this way at some point). It
+        # was also a privilege hole: a client could send `is_admin: true` for itself. The frontend
+        # never edits users through this endpoint — everything user-related has its own endpoint.
+        data['users'] = existing.get('users', [])
         save_data(data)
         return jsonify({'status': 'ok'})
     except Exception as e:
@@ -2008,11 +2096,14 @@ def login():
     # Tracked for lookup only — deliberately not surfaced anywhere in the UI.
     user['last_login'] = datetime.now(timezone.utc).isoformat()
     save_data(data)
+    must_change = user.get('must_change_password', False)
     return jsonify({
         'status': 'ok',
         'username': user['username'],
         'display_name': user['display_name'],
-        'must_change_password': user.get('must_change_password', False),
+        'must_change_password': must_change,
+        # No token until the seed/reset password has been changed — /api/change-password issues it.
+        'token': None if must_change else issue_token(user),
     })
 
 @app.route('/api/change-password', methods=['POST'])
@@ -2028,7 +2119,9 @@ def change_password():
     user['password_hash'] = generate_password_hash(new_password)
     user['must_change_password'] = False
     save_data(data)
-    return jsonify({'status': 'ok'})
+    # The new password hash changes the token fingerprint, so every older token for this user
+    # stops working; this fresh one is the only valid session.
+    return jsonify({'status': 'ok', 'token': issue_token(user)})
 
 def _result_for(product, draw):
     """Only hand back a cached result if it actually matches the requested draw."""
