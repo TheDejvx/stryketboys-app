@@ -1713,6 +1713,64 @@ def admin_reset_password():
     save_data(data)
     return jsonify({'status': 'ok'})
 
+@app.route('/api/admin/coupon/update', methods=['POST'])
+def admin_update_coupon():
+    """Admin edit of an already-saved coupon (asked for directly: "administrera en lapp som
+    ligger"). Edits in place: team names, picks, M marker, settled result, system type, uploader
+    and optionally a new photo. Unlike /api/coupon/save this keeps everything else on the week
+    (created_at, official_result, the push 'notified' flags, match_id/match_start per row), never
+    fires the "new coupon" push, and the client never advances the uploader rotation for it."""
+    payload = request.json or {}
+    requester, data = _require_admin()
+    if not requester:
+        return _auth_error()
+    week = next((w for w in data.get('weeks', []) if w.get('id') == payload.get('id')), None)
+    if not week:
+        return jsonify({'status': 'error', 'message': 'Kupongen finns inte längre'}), 404
+    rows_in = payload.get('rows')
+    if not isinstance(rows_in, list) or not rows_in:
+        return jsonify({'status': 'error', 'message': 'Raderna saknas'}), 400
+
+    old_rows = {r.get('row_num'): r for r in week.get('rows', [])}
+    new_rows = []
+    for r in rows_in:
+        picks = [s for s in ('1', 'X', '2') if s in (r.get('picks') or [])]
+        if not picks:
+            return jsonify({'status': 'error', 'message': f'Rad {r.get("row_num")} saknar tecken'}), 400
+        settled = r.get('settled_result')
+        new_rows.append({
+            **old_rows.get(r.get('row_num'), {}),
+            'row_num': r.get('row_num'),
+            'home': str(r.get('home') or '').strip(),
+            'away': str(r.get('away') or '').strip(),
+            'picks': picks,
+            'settled_result': settled if settled in ('1', 'X', '2') else None,
+            'marked': bool(r.get('marked')),
+        })
+    week['rows'] = new_rows
+
+    if payload.get('system_type') is not None:
+        week['system_type'] = str(payload.get('system_type')).strip() or 'Enkelrad'
+    if payload.get('uploaded_by_username'):
+        target = find_user(data, payload.get('uploaded_by_username'))
+        if not target:
+            return jsonify({'status': 'error', 'message': 'Okänd användare'}), 400
+        week['uploaded_by'] = target.get('display_name') or target.get('username')
+
+    image_b64 = payload.get('image_base64')
+    if image_b64:
+        try:
+            store_coupon_image(week['id'], base64.b64decode(image_b64))
+            week['has_image'] = True
+        except Exception as e:
+            print(f'admin_update_coupon: failed to store image ({e})')
+            return jsonify({'status': 'error', 'message': 'Kunde inte spara den nya bilden'}), 400
+
+    week['edited_at'] = datetime.now(timezone.utc).isoformat()
+    week['edited_by'] = requester.get('username')
+    save_data(data)
+    return jsonify({'status': 'ok', 'week': week})
+
 @app.route('/api/admin/push-broadcast', methods=['POST'])
 def admin_push_broadcast():
     payload = request.json or {}
