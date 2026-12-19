@@ -893,30 +893,108 @@ def _estimate_minute(ev):
 # acceptable miss rather than something worth the complexity of persisting.
 _last_known_score = {}
 
+# A detected goal waits here (up to GOAL_SCORER_WAIT_S) for ESPN to name the scorer before the
+# push goes out — asked for directly ("lägg till målgörare i pushnotisen"). Svenska Spel's API
+# only has the score; ESPN (see "MATCH EVENTS" further down) can lag it by up to a minute or so.
+# In-memory like _last_known_score: a restart mid-wait just drops that one push.
+GOAL_SCORER_WAIT_S = 90
+_pending_goals = {}  # match_id -> {prev, score, detected_at, minute}
+_announced_goals = {}  # match_id -> {(minute, player)} of ESPN goal entries already named in a push
+
+def _bold_digits(value):
+    """Push bodies are plain text, so 'bold' means Unicode Mathematical Sans-Serif Bold digits
+    (U+1D7EC..) — asked for: the scoring team's new number in bold."""
+    return ''.join(chr(0x1D7EC + int(c)) if c.isdigit() else c for c in str(value))
+
+def _goal_scorers(week, row, prev, score):
+    """The ESPN goal entries for the goals between prev and score. [] = ESPN doesn't have this
+    match (send without names right away); None = ESPN hasn't caught up yet (keep waiting)."""
+    try:
+        ev = find_espn_event(week, row)
+        if not ev:
+            return []
+        timeline = espn_match_events(ev, max_age=10)
+    except Exception as e:
+        print(f'goal push: ESPN lookup failed for {row.get("home")} - {row.get("away")} ({e})')
+        return None
+    goals = [e for e in timeline.get('events', []) if e.get('kind') == 'goal']
+    new = sum(score) - sum(prev)
+    # "Caught up" = ESPN's own score has reached ours (falls back to counting its goal list). Using
+    # the score rather than the list length means one goal ESPN never lists doesn't make every
+    # later goal in that match wait out the timeout too.
+    try:
+        espn_total = int(timeline['home']['score']) + int(timeline['away']['score'])
+    except (KeyError, TypeError, ValueError):
+        espn_total = len(goals)
+    if espn_total < sum(score):
+        return None
+    # Only goals no earlier push has named yet — so a goal ESPN never lists gets no name rather
+    # than the previous scorer's name a second time.
+    announced = _announced_goals.setdefault(row.get('match_id'), set())
+    fresh = [g for g in goals if (g.get('minute'), g.get('player')) not in announced]
+    picked = fresh[-new:] if new > 0 else []
+    announced.update((g.get('minute'), g.get('player')) for g in picked)
+    return picked
+
+def _send_goal_push(data, recipients, week, row, pending, scorers):
+    prev, score = pending['prev'], pending['score']
+    teams = []
+    if score[0] > prev[0]:
+        teams.append(row.get('home') or 'Hemmalaget')
+    if score[1] > prev[1]:
+        teams.append(row.get('away') or 'Bortalaget')
+    home_txt = _bold_digits(score[0]) if score[0] > prev[0] else str(score[0])
+    away_txt = _bold_digits(score[1]) if score[1] > prev[1] else str(score[1])
+    sign = ('1' if score[0] > score[1] else '2' if score[1] > score[0] else 'X')
+    picks = ', '.join(row.get('picks') or [])
+    line = f'{row.get("home")} - {row.get("away")}: {home_txt}-{away_txt} ({sign})'
+    if scorers:
+        parts = []
+        for g in scorers:
+            part = f'{g.get("player") or "?"} {g.get("minute") or ""}'.strip()
+            if g.get('note'):
+                part += f' ({g["note"]})'
+            elif g.get('assist'):
+                part += f' (assist {g["assist"]})'
+            parts.append(part)
+        body = f'⚽ {", ".join(parts)}\n{line} — Ni har bettat: {picks}'
+    else:
+        minute = pending.get('minute') or ''
+        body = f'{line}{" · " + minute if minute else ""} — Ni har bettat: {picks}'
+    return broadcast_push(
+        recipients,
+        title=f'⚽ Mål för {" och ".join(teams)}!',
+        body=body,
+        tag=f'goal-{row.get("match_id")}-{score[0]}-{score[1]}',
+        log_data=data,
+    )
+
 def check_goal_notifications(data):
     """Detects a score change since the last poll for any row in an active (not-yet-fully-
-    settled) week, and pushes a goal alert to whoever has goal_notifications_enabled — naming the
-    match, who scored, the live minute, the resulting 1X2 sign, and what we ourselves bet on that
-    row, so the recipient immediately knows if it's good or bad news. Returns True if any stale
-    subscription got dropped along the way, mirroring the other checks — the caller should
-    save_data(data) if so."""
+    settled) week and queues a goal alert for whoever has goal_notifications_enabled. Each cycle
+    the queue is flushed once ESPN names the scorer(s), or after GOAL_SCORER_WAIT_S without them.
+    The push names the match, the scorer(s) with ESPN's minute, the score with the scoring team's
+    number in bold, the 1X2 sign and what we bet on that row. A goal taken back (VAR) before the
+    push went out cancels it. Returns True if any stale subscription got dropped, mirroring the
+    other checks — the caller should save_data(data) if so."""
     changed = False
     recipients = {'users': [u for u in data.get('users', []) if u.get('goal_notifications_enabled')]}
     if not recipients['users']:
+        _pending_goals.clear()
         return False
+    rows_by_key = {}
     for week in data.get('weeks', []):
         rows = week.get('rows') or []
         if not rows or all(r.get('settled_result') for r in rows):
             continue  # already fully settled — nothing live left to watch
         product = week.get('product', 'stryktipset')
         draw = _draw_cache.get(product, {}).get(week.get('draw_number'))
-        if not draw:
-            continue
-        events_by_id = {ev['match_id']: ev for ev in draw.get('events', []) if ev.get('match_id')}
+        events_by_id = {ev['match_id']: ev for ev in (draw or {}).get('events', []) if ev.get('match_id')}
         for row in rows:
             match_id = row.get('match_id')
             if not match_id:
                 continue
+            rows_by_key[match_id] = (week, row)
             ev = events_by_id.get(match_id)
             if not ev or not _is_live(ev) or _is_interrupted(ev):
                 continue
@@ -927,25 +1005,30 @@ def check_goal_notifications(data):
             _last_known_score[match_id] = score
             if prev is None or score == prev:
                 continue  # first sighting (seed baseline, don't fire retroactively) or unchanged
-            scorers = []
-            if score[0] > prev[0]:
-                scorers.append(row.get('home') or ev.get('home') or 'Hemmalaget')
-            if score[1] > prev[1]:
-                scorers.append(row.get('away') or ev.get('away') or 'Bortalaget')
-            if not scorers:
+            pending = _pending_goals.get(match_id)
+            if pending:
+                if sum(score) <= sum(pending['prev']):
+                    del _pending_goals[match_id]  # the goal was taken back before we announced it
+                    continue
+                pending['score'] = score  # another goal (or a correction) while still waiting
+                pending['minute'] = _estimate_minute(ev) or ''
+                continue
+            if score[0] <= prev[0] and score[1] <= prev[1]:
                 continue  # a total went down (e.g. a VAR-overturned goal) — not a goal to announce
-            sign = _derive_result_sign(ev) or '?'
-            minute = _estimate_minute(ev) or ''
-            picks = ', '.join(row.get('picks') or [])
-            if broadcast_push(
-                recipients,
-                title=f'⚽ Mål för {" och ".join(scorers)}!',
-                body=f'{row.get("home")} - {row.get("away")}: {score[0]}-{score[1]} ({sign})'
-                     f'{" · " + minute if minute else ""} — Ni har bettat: {picks}',
-                tag=f'goal-{match_id}-{score[0]}-{score[1]}',
-                log_data=data,
-            ):
-                changed = True
+            _pending_goals[match_id] = {'prev': prev, 'score': score, 'detected_at': time.monotonic(),
+                                        'minute': _estimate_minute(ev) or ''}
+
+    for match_id, pending in list(_pending_goals.items()):
+        if match_id not in rows_by_key:
+            del _pending_goals[match_id]  # week settled or deleted meanwhile
+            continue
+        week, row = rows_by_key[match_id]
+        scorers = _goal_scorers(week, row, pending['prev'], pending['score'])
+        if scorers is None and time.monotonic() - pending['detected_at'] < GOAL_SCORER_WAIT_S:
+            continue  # ESPN hasn't got the scorer yet — try again next cycle
+        del _pending_goals[match_id]
+        if _send_goal_push(data, recipients, week, row, pending, scorers or []):
+            changed = True
     return changed
 
 def _active_draw_numbers(product):
@@ -1080,7 +1163,9 @@ def background_poller():
             # outer catch means the loop always survives to the next sleep/cycle no matter what.
             print(f'Background poller top-level error (thread would have died without this): {e}')
             _poller_heartbeat['last_error'] = str(e)
-        time.sleep(LIVE_POLL_SECONDS if any_live else IDLE_POLL_SECONDS)
+        # A queued goal push (waiting for ESPN's scorer) needs the fast cadence even if the
+        # match just ended — otherwise a last-minute goal could wait out the 10-min idle sleep.
+        time.sleep(LIVE_POLL_SECONDS if any_live or _pending_goals else IDLE_POLL_SECONDS)
 
 threading.Thread(target=background_poller, daemon=True).start()
 
@@ -2260,7 +2345,7 @@ def _espn_event_entry(kind_raw, text, scoring, side, minute, names, short_text='
         return None
     return entry
 
-def espn_match_events(ev):
+def espn_match_events(ev, max_age=None):
     """Timeline for one ESPN event: the summary's keyEvents (goals with assists, cards, subs),
     falling back to the scoreboard's goal/card details if the summary can't be had."""
     def state_of(status):
@@ -2298,7 +2383,7 @@ def espn_match_events(ev):
     hit = _espn_cache.get(key)
     if hit:
         age = time.monotonic() - hit[0]
-        ttl = {'in': 30, 'pre': 300}.get(hit[1].get('state'), 6 * 3600)
+        ttl = max_age if max_age is not None else {'in': 30, 'pre': 300}.get(hit[1].get('state'), 6 * 3600)
         if age < ttl:
             return hit[1]
     try:
