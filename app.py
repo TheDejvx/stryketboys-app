@@ -975,8 +975,8 @@ def check_goal_notifications(data):
     the queue is flushed once ESPN names the scorer(s), or after GOAL_SCORER_WAIT_S without them.
     The push names the match, the scorer(s) with ESPN's minute, the score with the scoring team's
     number in bold, the 1X2 sign and what we bet on that row. A goal taken back (VAR) before the
-    push went out cancels it. Returns True if any stale subscription got dropped, mirroring the
-    other checks — the caller should save_data(data) if so."""
+    push went out cancels it. Returns True whenever a push was sent (its push_log entry, and any
+    dropped subscription, need saving) — the caller should save_data(data) if so."""
     changed = False
     recipients = {'users': [u for u in data.get('users', []) if u.get('goal_notifications_enabled')]}
     if not recipients['users']:
@@ -1027,8 +1027,12 @@ def check_goal_notifications(data):
         if scorers is None and time.monotonic() - pending['detected_at'] < GOAL_SCORER_WAIT_S:
             continue  # ESPN hasn't got the scorer yet — try again next cycle
         del _pending_goals[match_id]
-        if _send_goal_push(data, recipients, week, row, pending, scorers or []):
-            changed = True
+        _send_goal_push(data, recipients, week, row, pending, scorers or [])
+        # Always ask for a save after a send: broadcast_push() wrote a push_log entry into
+        # `data` (and maybe pruned a dead subscription). Returning True only on a pruned
+        # subscription, as this used to, meant almost every goal push vanished from the Admin
+        # push log, since the poller only saves when a check reports a change.
+        changed = True
     return changed
 
 def _active_draw_numbers(product):
