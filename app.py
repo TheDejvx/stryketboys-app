@@ -1190,6 +1190,10 @@ def background_poller():
                     save_data(data)
             except Exception as e:
                 print(f'Background poller notification check error: {e}')
+            try:
+                persist_finished_match_events(data)
+            except Exception as e:
+                print(f'Background poller match-events error: {e}')
             _poller_heartbeat['last_cycle_at'] = datetime.now(timezone.utc).isoformat()
             _poller_heartbeat['cycle_count'] += 1
             _poller_heartbeat['last_error'] = None
@@ -2329,11 +2333,13 @@ def find_espn_event(week, row):
         pass
     ymd = (start or datetime.now(timezone.utc)).astimezone(ESPN_DATE_TZ).strftime('%Y%m%d')
     best, best_score = None, 0.0
+    failures = 0
     for league in ESPN_LEAGUES:
         try:
             events = espn_scoreboard(league, ymd)
         except Exception as e:
             print(f'espn: scoreboard {league} {ymd} failed ({e})')
+            failures += 1
             continue
         for ev in events:
             if start and ev.get('date'):
@@ -2348,6 +2354,8 @@ def find_espn_event(week, row):
                 best, best_score = ev, score
         if best_score >= 0.95:
             break
+    if failures == len(ESPN_LEAGUES):
+        raise RuntimeError(f'every ESPN scoreboard failed for {ymd}')  # ESPN down, not "no such match"
     found = best if best_score >= 0.6 else None
     _espn_match_map[key] = (time.monotonic(), found)
     return found
@@ -2451,6 +2459,121 @@ def espn_match_events(ev, max_age=None):
             'events': events}
 
 
+# ── Finished matches' events, persisted ──
+# Asked for directly: once a match is over its timeline can't change, so it's stored and served
+# from the database instead of ESPN — survives redeploys, and keeps Historik's scorers even if
+# ESPN ever drops old matches or changes its API. Own collection (`stryk_match_events`, `_id`
+# "<week_id>:<row_num>"), like the photos, because the main stryk_state document is overwritten
+# wholesale by every client /api/save. JSON fallback: gitignored match_events.json.
+MATCH_EVENTS_FILE = os.path.join(os.path.dirname(__file__), 'match_events.json')
+EVENTS_FINAL_AFTER = timedelta(hours=3)  # from kickoff: ESPN has settled late scorer corrections
+EVENTS_BACKFILL_PER_CYCLE = 5            # gentle on ESPN while catching up on old weeks
+_stored_event_keys = None                # set of stored keys, loaded lazily
+_match_events_lock = threading.Lock()
+
+def _match_events_key(week_id, row_num):
+    return f'{week_id}:{row_num}'
+
+def _load_events_file():
+    if os.path.exists(MATCH_EVENTS_FILE):
+        with open(MATCH_EVENTS_FILE, 'r', encoding='utf-8') as f:
+            return json.load(f)
+    return {}
+
+def stored_event_keys():
+    global _stored_event_keys
+    if _stored_event_keys is None:
+        db = get_db()
+        if db is not None:
+            _stored_event_keys = {d['_id'] for d in db.stryk_match_events.find({}, {'_id': 1})}
+        else:
+            _stored_event_keys = set(_load_events_file())
+    return _stored_event_keys
+
+def get_stored_match_events(key):
+    if key not in stored_event_keys():
+        return None
+    db = get_db()
+    if db is not None:
+        doc = db.stryk_match_events.find_one({'_id': key})
+        return doc.get('data') if doc else None
+    return (_load_events_file().get(key) or {}).get('data')
+
+def store_match_events(key, payload, espn_id=None):
+    doc = {'data': payload, 'espn_id': espn_id, 'saved_at': datetime.now(timezone.utc).isoformat()}
+    with _match_events_lock:
+        db = get_db()
+        if db is not None:
+            db.stryk_match_events.replace_one({'_id': key}, {'_id': key, **doc}, upsert=True)
+        else:
+            all_docs = _load_events_file()
+            all_docs[key] = doc
+            with open(MATCH_EVENTS_FILE, 'w', encoding='utf-8') as f:
+                json.dump(all_docs, f, ensure_ascii=False)
+        stored_event_keys().add(key)
+    print(f'match events stored: {key} ({"found" if payload.get("found") else "not on ESPN"})')
+
+def _since_kickoff(row):
+    try:
+        return datetime.now(timezone.utc) - datetime.fromisoformat((row.get('match_start') or '').replace('Z', '+00:00'))
+    except ValueError:
+        return None
+
+def _match_is_final(row, ev=None):
+    """Over (settled, or the draw says so), and long enough ago (EVENTS_FINAL_AFTER from
+    kickoff) that ESPN won't still be correcting it."""
+    age = _since_kickoff(row)
+    if age is None or age < EVENTS_FINAL_AFTER:
+        return False
+    return bool(row.get('settled_result')) or (ev is not None and _looks_finished(ev))
+
+def match_events_for_row(week, row):
+    """What /api/match-events serves: the stored copy if there is one, else live from ESPN —
+    storing it once the match is final. Raises if ESPN is unreachable."""
+    key = _match_events_key(week.get('id'), row.get('row_num'))
+    stored = get_stored_match_events(key)
+    if stored is not None:
+        return stored
+    ev = find_espn_event(week, row)
+    age = _since_kickoff(row)
+    if not ev:
+        payload = {'found': False}
+        # Store a miss only for a match over a day old — a fresh miss may just be ESPN lagging.
+        if age is not None and age > timedelta(days=1):
+            store_match_events(key, payload)
+        return payload
+    payload = {'found': True, **espn_match_events(ev)}
+    # ESPN itself says it's over, and kickoff was EVENTS_FINAL_AFTER ago: final, store it.
+    if payload.get('state') == 'post' and age is not None and age >= EVENTS_FINAL_AFTER:
+        store_match_events(key, payload, ev.get('id'))
+    return payload
+
+def persist_finished_match_events(data):
+    """Poller step: store the timeline of every finished match nobody happened to open, a few
+    per cycle, so Historik keeps its scorers regardless of ESPN. Includes weeks from before this
+    shipped (a gradual backfill)."""
+    done = 0
+    keys = stored_event_keys()
+    for week in sorted(data.get('weeks', []), key=lambda w: w.get('created_at') or '', reverse=True):
+        product = week.get('product', 'stryktipset')
+        draw = _draw_cache.get(product, {}).get(week.get('draw_number')) or {}
+        events_by_id = {ev['match_id']: ev for ev in draw.get('events', []) if ev.get('match_id')}
+        for row in week.get('rows') or []:
+            if done >= EVENTS_BACKFILL_PER_CYCLE:
+                return
+            key = _match_events_key(week.get('id'), row.get('row_num'))
+            if key in keys or not _match_is_final(row, events_by_id.get(row.get('match_id'))):
+                continue
+            try:
+                payload = match_events_for_row(week, row)
+            except Exception as e:
+                print(f'persist_finished_match_events: {key} failed ({e}) — retrying next cycle')
+                return  # ESPN trouble: stop for this cycle
+            done += 1
+            if key not in keys:
+                print(f'persist_finished_match_events: {key} not stored yet (state {payload.get("state")})')
+
+
 # ── ROUTES ──
 
 @app.route('/')
@@ -2471,10 +2594,7 @@ def match_events():
     if not row:
         return jsonify({'status': 'error', 'message': 'Hittade inte raden'}), 404
     try:
-        ev = find_espn_event(week, row)
-        if not ev:
-            return jsonify({'status': 'ok', 'found': False})
-        return jsonify({'status': 'ok', 'found': True, **espn_match_events(ev)})
+        return jsonify({'status': 'ok', **match_events_for_row(week, row)})
     except Exception as e:
         print(f'match_events: {week_id} row {row_num} failed ({e})')
         return jsonify({'status': 'error', 'message': 'Kunde inte hämta matchhändelser just nu'}), 502
