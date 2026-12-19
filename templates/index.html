@@ -151,6 +151,19 @@ body {
 .match-row.low-conf { background: #fff8e1; }
 .match-row.tip-correct { background: var(--win-bg); }
 .match-row.tip-wrong { background: var(--loss-bg); }
+.match-row.clickable { cursor: pointer; }
+.match-row.open { border-bottom-style: dashed; }
+/* Tap-a-match timeline (goal scorers, cards, subs — from ESPN via /api/match-events) */
+.match-detail { padding: 8px 14px 12px; border-bottom: 1px solid var(--border); background: var(--light-bg); color: var(--text); font-size: 12.5px; }
+.md-head { display: flex; justify-content: space-between; gap: 8px; font-weight: 700; margin-bottom: 6px; }
+.md-head .md-status { color: var(--muted); font-weight: 600; white-space: nowrap; }
+.md-ev { display: flex; align-items: baseline; gap: 6px; padding: 3px 0; }
+.md-ev.md-away { flex-direction: row-reverse; text-align: right; }
+.md-min { font-weight: 700; color: var(--muted); min-width: 38px; font-size: 11.5px; }
+.md-ev.md-away .md-min { text-align: right; }
+.md-sub { color: var(--muted); font-size: 11px; }
+.md-empty { color: var(--muted); padding: 2px 0; }
+.md-src { color: var(--muted); font-size: 10px; margin-top: 6px; text-align: right; }
 .match-row-left { min-width: 0; flex: 1; }
 .match-row-num { font-size: 10px; color: var(--muted); font-weight: 700; }
 .match-teams { font-weight: 600; font-size: 13.5px; line-height: 1.3; }
@@ -1409,14 +1422,16 @@ function buildWeekRows(week) {
 
     const manualPicker = (finished && !row.settled_result) ? `
       <div class="match-pills" style="margin-top:4px">
-        ${['1','X','2'].map(s => `<span class="pick-pill editable" onclick="setManualResult('${esc(week.id)}',${row.row_num},'${s}')">${s}</span>`).join('')}
+        ${['1','X','2'].map(s => `<span class="pick-pill editable" onclick="event.stopPropagation(); setManualResult('${esc(week.id)}',${row.row_num},'${s}')">${s}</span>`).join('')}
       </div>` : '';
 
     const oddsText = (ev && ev.odds_1 != null && ev.odds_x != null && ev.odds_2 != null)
       ? ` · ${ev.odds_1.toFixed(2)} / ${ev.odds_x.toFixed(2)} / ${ev.odds_2.toFixed(2)}`
       : '';
 
-    return `<div class="match-row${tipHit ? ' tip-correct' : ''}${tipMiss ? ' tip-wrong' : ''}">
+    const detailKey = `${week.id}:${row.row_num}`;
+    const detailOpen = expandedMatches.has(detailKey);
+    return `<div class="match-row clickable${detailOpen ? ' open' : ''}${tipHit ? ' tip-correct' : ''}${tipMiss ? ' tip-wrong' : ''}" onclick="toggleMatchDetail('${esc(week.id)}',${row.row_num})">
       <div class="match-row-left">
         <div class="match-row-num">#${row.row_num}</div>
         <div class="match-teams">${esc(row.home)} - ${esc(row.away)}${row.marked ? ' <span class="m-badge" title="M-markering">M</span>' : ''}</div>
@@ -1430,7 +1445,7 @@ function buildWeekRows(week) {
         </div>
         ${manualPicker}
       </div>
-    </div>`;
+    </div>${detailOpen ? matchDetailHtml(week.id, row) : ''}`;
   }).join('');
 
   return { rowsHtml, correct, wrong, pending, changed, allFinished };
@@ -1921,6 +1936,66 @@ function deleteWeek(weekId) {
     saveData();
     apiFetch(`/api/coupon/image/${encodeURIComponent(weekId)}`, { method: 'DELETE' }).catch(() => {});
   });
+}
+
+// ── MATCH DETAIL (tap a row: goal scorers, cards, subs) ──
+// Data comes from ESPN via /api/match-events (Svenska Spel's API has only the score). Open
+// rows are kept across the 20s re-renders; a live match refreshes its timeline every 30s.
+let expandedMatches = new Set();   // `${weekId}:${rowNum}`
+let matchEventsCache = {};         // key -> { at, data, loading, error }
+function toggleMatchDetail(weekId, rowNum) {
+  const key = `${weekId}:${rowNum}`;
+  if (expandedMatches.has(key)) expandedMatches.delete(key);
+  else { expandedMatches.add(key); loadMatchEvents(weekId, rowNum); }
+  render();
+}
+async function loadMatchEvents(weekId, rowNum) {
+  const key = `${weekId}:${rowNum}`;
+  const entry = matchEventsCache[key] || (matchEventsCache[key] = {});
+  if (entry.loading) return;
+  entry.loading = true;
+  try {
+    const r = await fetch(`/api/match-events?week_id=${encodeURIComponent(weekId)}&row=${rowNum}`);
+    const data = await r.json().catch(() => ({}));
+    if (data.status === 'ok') { entry.data = data; entry.error = null; }
+    else entry.error = data.message || 'Kunde inte hämta matchhändelser just nu';
+  } catch (e) {
+    entry.error = 'Kunde inte hämta matchhändelser — kolla uppkopplingen';
+  }
+  entry.at = Date.now();
+  entry.loading = false;
+  if (expandedMatches.has(key)) render();
+}
+const MATCH_EVENT_ICONS = { goal: '⚽', yellow: '🟨', red: '🟥', sub: '🔄', pen_miss: '❌' };
+function matchDetailHtml(weekId, row) {
+  const key = `${weekId}:${row.row_num}`;
+  const entry = matchEventsCache[key] || {};
+  const d = entry.data;
+  // Live match: refresh the timeline when the cached copy is older than 30s (render() runs on
+  // every 20s draw poll, so this keeps an open row current without a separate timer).
+  if (d && d.found && d.state === 'in' && !entry.loading && Date.now() - (entry.at || 0) > 30000) {
+    setTimeout(() => loadMatchEvents(weekId, row.row_num), 0);
+  }
+  let body;
+  if (!d && entry.error) body = `<div class="md-empty">${esc(entry.error)}</div>`;
+  else if (!d) body = `<div class="md-empty">⏳ Hämtar matchhändelser...</div>`;
+  else if (!d.found) body = `<div class="md-empty">Hittade inte matchen hos ESPN, så målgörare saknas för den här.</div>`;
+  else {
+    const head = `<div class="md-head"><span>${esc(d.home.name)} ${esc(d.home.score ?? '')}–${esc(d.away.score ?? '')} ${esc(d.away.name)}</span><span class="md-status">${esc(d.detail || '')}</span></div>`;
+    let list;
+    if (d.state === 'pre') list = `<div class="md-empty">Matchen har inte startat än.</div>`;
+    else if (!d.events.length) list = `<div class="md-empty">Inga mål eller kort än.</div>`;
+    else list = d.events.map(ev => {
+      let text = esc(ev.player || '');
+      if (ev.kind === 'goal' && ev.assist) text += ` <span class="md-sub">(${esc(ev.assist)})</span>`;
+      if (ev.note) text += ` <span class="md-sub">(${esc(ev.note)})</span>`;
+      if (ev.kind === 'sub') text = `${esc(ev.player)} <span class="md-sub">in · ${esc(ev.out || '')} ut</span>`;
+      if (ev.kind === 'pen_miss') text += ` <span class="md-sub">(missad straff)</span>`;
+      return `<div class="md-ev ${ev.side === 'away' ? 'md-away' : 'md-home'}"><span class="md-min">${esc(ev.minute)}</span><span>${MATCH_EVENT_ICONS[ev.kind] || '•'}</span><span>${text}</span></div>`;
+    }).join('');
+    body = head + list;
+  }
+  return `<div class="match-detail" onclick="event.stopPropagation()">${body}<div class="md-src">Källa: ESPN</div></div>`;
 }
 
 // ── HISTORIK ──

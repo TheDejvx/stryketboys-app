@@ -2116,11 +2116,245 @@ def horse_delete():
     return jsonify({'status': 'ok'})
 
 
+# ── MATCH EVENTS (ESPN) ──
+# Svenska Spel's draws API has only the score, no scorers or match clock. Asked for directly: tap
+# a match to see who scored, when, cards etc. API-Football's free plan doesn't cover the current
+# season, so this uses ESPN's public (undocumented, no key) soccer API — same trust level as the
+# Svenska Spel API itself. Verified from Railway on 2026-12-19 against a live coupon: all 13 rows
+# (Premier League + EFL) matched, with goals/assists/cards and the real clock.
+# Host gotcha: site.api.espn.com answers 403 (Akamai) from Railway's IPs; site.web.api.espn.com
+# serves the same JSON and works.
+ESPN_API = 'https://site.web.api.espn.com/apis/site/v2/sports/soccer'
+ESPN_LEAGUES = ('eng.1', 'eng.2', 'eng.3', 'eng.4', 'all')  # 'all' catches everything else
+ESPN_DATE_TZ = ZoneInfo('America/New_York')  # ESPN's ?dates= day boundary is US Eastern
+ESPN_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36'
+_espn_cache = {}       # key -> (fetched_at_monotonic, value)
+_espn_match_map = {}   # (week_id, row_num) -> (fetched_at_monotonic, event dict or None)
+_espn_lock = threading.Lock()
+
+def _espn_cached(key, max_age, fetch):
+    hit = _espn_cache.get(key)
+    if hit and time.monotonic() - hit[0] < max_age:
+        return hit[1]
+    value = fetch()
+    with _espn_lock:
+        if len(_espn_cache) > 300:
+            _espn_cache.clear()
+        _espn_cache[key] = (time.monotonic(), value)
+    return value
+
+def _espn_get(path):
+    import requests as req
+    r = req.get(ESPN_API + path, headers={'User-Agent': ESPN_UA, 'Accept': 'application/json'}, timeout=10)
+    r.raise_for_status()
+    return r.json()
+
+def espn_scoreboard(league, ymd, max_age=600):
+    """One league's matches on one (US Eastern) date, trimmed to what matching + the fallback
+    event list need."""
+    def fetch():
+        out = []
+        for e in _espn_get(f'/{league}/scoreboard?dates={ymd}&limit=500').get('events') or []:
+            comp = (e.get('competitions') or [{}])[0]
+            sides = {c.get('homeAway'): c for c in comp.get('competitors') or []}
+            if 'home' not in sides or 'away' not in sides:
+                continue
+            out.append({
+                'id': e.get('id'), 'league': league, 'date': e.get('date'),
+                'home': sides['home'].get('team', {}).get('displayName', ''),
+                'away': sides['away'].get('team', {}).get('displayName', ''),
+                'home_id': sides['home'].get('team', {}).get('id'),
+                'away_id': sides['away'].get('team', {}).get('id'),
+                'home_score': sides['home'].get('score'), 'away_score': sides['away'].get('score'),
+                'status': (e.get('status') or {}),
+                'details': comp.get('details') or [],
+            })
+        return out
+    return _espn_cached(f'sb:{league}:{ymd}', max_age, fetch)
+
+_TEAM_NOISE_RE = re.compile(r'\b(fc|afc|cf|sc|ac|utd|united|city|town|the|and)\b')
+def _team_norm(name):
+    import unicodedata
+    s = unicodedata.normalize('NFD', (name or '').lower())
+    s = ''.join(ch for ch in s if unicodedata.category(ch) != 'Mn').replace('&', ' ')
+    s = _TEAM_NOISE_RE.sub(' ', s)
+    return ' '.join(re.sub(r'[^a-z0-9 ]', ' ', s).split())
+
+def _team_sim(a, b):
+    a, b = _team_norm(a), _team_norm(b)
+    if not a or not b:
+        return 0.0
+    if a == b:
+        return 1.0
+    if a in b or b in a:
+        return 0.9
+    ta, tb = set(a.split()), set(b.split())
+    token = len(ta & tb) / max(len(ta), len(tb))
+    return max(token, SequenceMatcher(None, a, b).ratio() * 0.9)
+
+def find_espn_event(week, row):
+    """The ESPN event for one coupon row: fuzzy team names (the coupon's own, e.g. "Hull" vs
+    ESPN's "Hull City") plus kickoff within 3h. Cached per row; a miss is retried after 5 min."""
+    key = (week.get('id'), row.get('row_num'))
+    hit = _espn_match_map.get(key)
+    if hit and (hit[1] is not None or time.monotonic() - hit[0] < 300):
+        return hit[1]
+    start = None
+    try:
+        start = datetime.fromisoformat(row['match_start']) if row.get('match_start') else None
+    except ValueError:
+        pass
+    ymd = (start or datetime.now(timezone.utc)).astimezone(ESPN_DATE_TZ).strftime('%Y%m%d')
+    best, best_score = None, 0.0
+    for league in ESPN_LEAGUES:
+        try:
+            events = espn_scoreboard(league, ymd)
+        except Exception as e:
+            print(f'espn: scoreboard {league} {ymd} failed ({e})')
+            continue
+        for ev in events:
+            if start and ev.get('date'):
+                try:
+                    ev_start = datetime.fromisoformat(ev['date'].replace('Z', '+00:00'))
+                    if abs((ev_start - start).total_seconds()) > 3 * 3600:
+                        continue
+                except ValueError:
+                    pass
+            score = (_team_sim(row.get('home'), ev['home']) + _team_sim(row.get('away'), ev['away'])) / 2
+            if score > best_score:
+                best, best_score = ev, score
+        if best_score >= 0.95:
+            break
+    found = best if best_score >= 0.6 else None
+    _espn_match_map[key] = (time.monotonic(), found)
+    return found
+
+_SUB_RE = re.compile(r'(?:\.\s*|^)([^.]+?) replaces ([^.]+?)(?:\.|$)')
+def _espn_event_entry(kind_raw, text, scoring, side, minute, names, short_text=''):
+    t = (kind_raw or '').lower()
+    entry = {'minute': minute or '', 'side': side}
+    if scoring:
+        entry['kind'] = 'goal'
+        entry['player'] = names[0] if names else short_text
+        if 'own' in t:
+            entry['note'] = 'självmål'
+        elif 'penalty' in t:
+            entry['note'] = 'straff'
+        elif len(names) > 1:
+            entry['assist'] = names[1]
+    elif 'penalty' in t and ('miss' in t or 'save' in t):
+        entry.update(kind='pen_miss', player=names[0] if names else short_text)
+    elif 'red' in t:
+        entry.update(kind='red', player=names[0] if names else short_text)
+    elif 'yellow' in t:
+        entry.update(kind='yellow', player=names[0] if names else short_text)
+    elif 'substitution' in t:
+        m = _SUB_RE.search(text or '')
+        if m:
+            entry.update(kind='sub', player=m.group(1).strip(), out=m.group(2).strip())
+        elif len(names) >= 2:
+            entry.update(kind='sub', player=names[0], out=names[1])
+        else:
+            return None
+    else:
+        return None
+    return entry
+
+def espn_match_events(ev):
+    """Timeline for one ESPN event: the summary's keyEvents (goals with assists, cards, subs),
+    falling back to the scoreboard's goal/card details if the summary can't be had."""
+    def state_of(status):
+        typ = (status or {}).get('type') or {}
+        return typ.get('state') or 'pre', typ.get('shortDetail') or typ.get('detail') or ''
+
+    def fetch():
+        summary = _espn_get(f"/{ev['league']}/summary?event={ev['id']}")
+        comp = ((summary.get('header') or {}).get('competitions') or [{}])[0]
+        sides = {c.get('homeAway'): c for c in comp.get('competitors') or []}
+        home_id = sides.get('home', {}).get('team', {}).get('id') or ev['home_id']
+        away_id = sides.get('away', {}).get('team', {}).get('id') or ev['away_id']
+        state, detail = state_of(comp.get('status'))
+        events = []
+        for k in summary.get('keyEvents') or []:
+            team_id = (k.get('team') or {}).get('id')
+            side = 'home' if team_id == home_id else 'away' if team_id == away_id else None
+            names = [((p.get('athlete') or {}).get('displayName')) for p in k.get('participants') or []]
+            entry = _espn_event_entry((k.get('type') or {}).get('type') or (k.get('type') or {}).get('text'),
+                                      k.get('text'), k.get('scoringPlay'), side,
+                                      (k.get('clock') or {}).get('displayValue'), [n for n in names if n],
+                                      k.get('shortText') or '')
+            if entry:
+                events.append(entry)
+        return {
+            'state': state, 'detail': detail,
+            'home': {'name': sides.get('home', {}).get('team', {}).get('displayName') or ev['home'],
+                     'score': sides.get('home', {}).get('score')},
+            'away': {'name': sides.get('away', {}).get('team', {}).get('displayName') or ev['away'],
+                     'score': sides.get('away', {}).get('score')},
+            'events': events,
+        }
+
+    key = f"sum:{ev['id']}"
+    hit = _espn_cache.get(key)
+    if hit:
+        age = time.monotonic() - hit[0]
+        ttl = {'in': 30, 'pre': 300}.get(hit[1].get('state'), 6 * 3600)
+        if age < ttl:
+            return hit[1]
+    try:
+        return _espn_cached(key, 0, fetch)
+    except Exception as e:
+        print(f"espn: summary {ev['league']}/{ev['id']} failed ({e}) — using scoreboard details")
+    # Fallback: the scoreboard's own details (goals + cards, no assists/subs), refreshed often.
+    ymd = datetime.fromisoformat(ev['date'].replace('Z', '+00:00')).astimezone(ESPN_DATE_TZ).strftime('%Y%m%d')
+    fresh = next((x for x in espn_scoreboard(ev['league'], ymd, max_age=30) if x['id'] == ev['id']), ev)
+    state, detail = state_of(fresh.get('status'))
+    events = []
+    for d in fresh.get('details') or []:
+        team_id = (d.get('team') or {}).get('id')
+        side = 'home' if team_id == fresh['home_id'] else 'away' if team_id == fresh['away_id'] else None
+        kind = ((d.get('type') or {}).get('text') or '')
+        if d.get('ownGoal'):
+            kind += ' own'
+        if d.get('penaltyKick'):
+            kind += ' penalty'
+        entry = _espn_event_entry(kind, '', d.get('scoringPlay'), side, (d.get('clock') or {}).get('displayValue'),
+                                  [a.get('displayName') for a in d.get('athletesInvolved') or [] if a.get('displayName')])
+        if entry:
+            events.append(entry)
+    return {'state': state, 'detail': detail,
+            'home': {'name': fresh['home'], 'score': fresh.get('home_score')},
+            'away': {'name': fresh['away'], 'score': fresh.get('away_score')},
+            'events': events}
+
+
 # ── ROUTES ──
 
 @app.route('/')
 def index():
     return render_template('index.html')
+
+@app.route('/api/match-events')
+def match_events():
+    """Goal scorers, cards and subs for one coupon row (ESPN, see "MATCH EVENTS" above). Open
+    like /api/draw — viewing the app never needs a login."""
+    week_id = request.args.get('week_id', '')
+    try:
+        row_num = int(request.args.get('row', ''))
+    except ValueError:
+        return jsonify({'status': 'error', 'message': 'Ogiltig rad'}), 400
+    week = next((w for w in load_data().get('weeks', []) if w.get('id') == week_id), None)
+    row = next((r for r in (week or {}).get('rows', []) if r.get('row_num') == row_num), None)
+    if not row:
+        return jsonify({'status': 'error', 'message': 'Hittade inte raden'}), 404
+    try:
+        ev = find_espn_event(week, row)
+        if not ev:
+            return jsonify({'status': 'ok', 'found': False})
+        return jsonify({'status': 'ok', 'found': True, **espn_match_events(ev)})
+    except Exception as e:
+        print(f'match_events: {week_id} row {row_num} failed ({e})')
+        return jsonify({'status': 'error', 'message': 'Kunde inte hämta matchhändelser just nu'}), 502
 
 @app.route('/api/data')
 def get_data():
