@@ -1981,7 +1981,7 @@ function matchDetailHtml(weekId, row) {
   else if (!d) body = `<div class="md-empty">⏳ Hämtar matchhändelser...</div>`;
   else if (!d.found) body = `<div class="md-empty">Hittade inte matchen hos ESPN, så målgörare saknas för den här.</div>`;
   else {
-    const head = `<div class="md-head"><span>${esc(d.home.name)} ${esc(d.home.score ?? '')}–${esc(d.away.score ?? '')} ${esc(d.away.name)}</span><span class="md-status">${esc(d.detail || '')}</span></div>`;
+    const head = `<div class="md-head"><span>${esc(d.home.name)} ${esc(d.home.score ?? '')}–${esc(d.away.score ?? '')} ${esc(d.away.name)}</span><span class="md-status">${d.state === 'pre' ? '' : esc(d.detail || '')}</span></div>`;
     let list;
     if (d.state === 'pre') list = `<div class="md-empty">Matchen har inte startat än.</div>`;
     else if (!d.events.length) list = `<div class="md-empty">Inga mål eller kort än.</div>`;
