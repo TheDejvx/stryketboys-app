@@ -1397,6 +1397,12 @@ function buildWeekRows(week) {
     } else if (liveSign) {
       const hit = (row.picks || []).includes(liveSign);
       if (hit) correct++; else wrong++;
+    } else if (!live && (row.picks || []).includes('X') &&
+               (ev || (row.match_start && new Date(row.match_start) > new Date()))) {
+      // Not kicked off yet, and we have X on it: 0-0 is an X, so it counts as right until the
+      // score says otherwise (asked for directly). Same rule as _current_correct() in app.py,
+      // which the goal push uses for its "N rätt just nu" line.
+      correct++;
     } else {
       pending++;
     }
@@ -1518,7 +1524,7 @@ function weekCardHtml(week, built, opts) {
       <div class="matches-meta" style="padding:8px 16px;color:var(--muted);font-size:11px">${esc(week.system_type || 'Enkelrad')}</div>
       ${built.rowsHtml}
     </div>
-    ${payoutBannerHtml(product, week.draw_number, built.correct, built.pending)}
+    ${payoutBannerHtml(product, week.draw_number, built.correct, built.allFinished ? 0 : 1)}
     ${payoutTable ? `<div class="card">${payoutTable}</div>` : ''}`;
 }
 
@@ -2045,7 +2051,7 @@ function renderHistory() {
       if (built.changed) anyChanged = true;
       detailHtml = `<div class="week-detail">
         ${isAdminUser() ? `<div style="padding:10px 16px 0;text-align:right"><button class="btn-edit" onclick="editWeek('${esc(w.id)}')">✏️ Redigera kupong</button></div>` : ''}
-        ${payoutBannerHtml(product, w.draw_number, built.correct, built.pending)}
+        ${payoutBannerHtml(product, w.draw_number, built.correct, built.allFinished ? 0 : 1)}
         <div class="matches-meta" style="padding:8px 16px;color:var(--muted);font-size:11px">${esc(w.system_type || 'Enkelrad')}</div>
         ${built.rowsHtml}
         ${payoutTableHtml(product, w.draw_number, built.correct)}

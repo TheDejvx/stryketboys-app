@@ -936,6 +936,39 @@ def _goal_scorers(week, row, prev, score):
     announced.update((g.get('minute'), g.get('player')) for g in picked)
     return picked
 
+def _starts_in_future(match_start):
+    try:
+        return bool(match_start) and datetime.fromisoformat(match_start.replace('Z', '+00:00')) > datetime.now(timezone.utc)
+    except ValueError:
+        return False
+
+def _current_correct(week):
+    """How many rows are right *right now* — the same rule as the app's Rätt count
+    (buildWeekRows() in templates/index.html): a settled row counts by its result, a started or
+    finished match by its current/final sign (the official outcome once published), and a match
+    that hasn't kicked off yet counts as right if we have X on it, since 0-0 is an X until
+    something changes (asked for directly)."""
+    product = week.get('product', 'stryktipset')
+    dn = week.get('draw_number')
+    events_by_id = {ev['match_id']: ev for ev in (_draw_cache.get(product, {}).get(dn) or {}).get('events', [])
+                    if ev.get('match_id')}
+    official = ((_result_cache.get(product) or {}).get(dn) or {}).get('outcomes') or {}
+    correct = 0
+    for row in week.get('rows') or []:
+        picks = row.get('picks') or []
+        ev = events_by_id.get(row.get('match_id'))
+        if row.get('settled_result'):
+            sign = row['settled_result']
+        elif ev and (_looks_finished(ev) or _is_live(ev)):
+            sign = official.get(str(row.get('match_id'))) or _derive_result_sign(ev)
+        elif ev or _starts_in_future(row.get('match_start')):
+            sign = 'X'  # not started yet: counts as right only if we have X on it
+        else:
+            sign = None  # no draw data and no future kickoff: unknown, don't count it
+        if sign and sign in picks:
+            correct += 1
+    return correct
+
 def _send_goal_push(data, recipients, week, row, pending, scorers):
     prev, score = pending['prev'], pending['score']
     teams = []
@@ -961,6 +994,7 @@ def _send_goal_push(data, recipients, week, row, pending, scorers):
     else:
         minute = pending.get('minute') or ''
         body = f'{line}{" · " + minute if minute else ""} — Ni har bettat: {picks}'
+    body += f'\n📊 {_current_correct(week)} rätt just nu'
     return broadcast_push(
         recipients,
         title=f'⚽ Mål för {" och ".join(teams)}!',
