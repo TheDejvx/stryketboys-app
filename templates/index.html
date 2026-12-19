@@ -210,6 +210,17 @@ body {
   outline: none; background: var(--white); color: var(--text);
 }
 .edit-row-teams input:focus { border-color: var(--primary); }
+/* Admin edit of a saved coupon: per-row result override (Auto = let the live data decide). */
+.edit-result { display: flex; align-items: center; gap: 4px; font-size: 10.5px; color: var(--muted); font-weight: 700; margin-top: 2px; }
+.result-chip {
+  padding: 2px 7px; border-radius: 6px; border: 1px solid var(--border); background: var(--white);
+  color: var(--text); font-size: 10.5px; font-weight: 700; cursor: pointer; user-select: none;
+}
+.result-chip.active { background: var(--primary-dark); border-color: var(--primary-dark); color: var(--white); }
+.btn-edit {
+  background: transparent; border: 1px solid var(--border); color: var(--text); border-radius: 8px;
+  padding: 4px 9px; font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap;
+}
 
 /* ── TABLE / WRAP ── */
 .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
@@ -1479,13 +1490,14 @@ function weekCardHtml(week, built, opts) {
     </div>`;
   const refreshBtn = opts.showRefresh ? `<button class="btn-ghost" onclick="manualRefresh('${product}', this, ${week.draw_number})" title="Uppdatera nu">🔄</button>` : '';
   const deleteBtn = opts.showDelete ? `<button class="btn-delete" onclick="event.stopPropagation(); deleteWeek('${esc(week.id)}')" title="Ta bort kupong">🗑 Ta bort</button>` : '';
+  const editBtn = isAdminUser() ? `<button class="btn-edit" onclick="editWeek('${esc(week.id)}')" title="Redigera kupong">✏️ Redigera</button>` : '';
   const payoutTable = payoutTableHtml(product, week.draw_number, built.correct);
   return `
     ${tallyHtml}
     <div class="card">
       <div class="card-header">
         <h2>${esc(title)}</h2>
-        <div style="display:flex;align-items:center;gap:8px">${refreshBtn}${deleteBtn}</div>
+        <div style="display:flex;align-items:center;gap:8px">${refreshBtn}${editBtn}${deleteBtn}</div>
       </div>
       ${draw ? drawMetaHtml(draw, product) : ''}
       <div class="matches-meta" style="padding:8px 16px;color:var(--muted);font-size:11px">${esc(week.system_type || 'Enkelrad')}</div>
@@ -1674,6 +1686,10 @@ function decodePreviewHtml() {
         <input value="${esc(row.home)}" oninput="updatePreviewField(${idx},'home',this.value)" placeholder="Hemmalag">
         <input value="${esc(row.away)}" oninput="updatePreviewField(${idx},'away',this.value)" placeholder="Bortalag">
         ${row.low_confidence ? '<span class="low-conf-flag">⚠ Matcha inte mot spelschemat – kontrollera</span>' : ''}
+        ${p.editWeekId ? `<div class="edit-result">Resultat:
+          ${[['', 'Auto'], ['1', '1'], ['X', 'X'], ['2', '2']].map(([v, label]) =>
+            `<span class="result-chip${(row.settled_result || '') === v ? ' active' : ''}" onclick="setPreviewResult(${idx},'${v}')">${label}</span>`).join('')}
+        </div>` : ''}
       </div>
       <div class="match-pills">
         ${pillsHtml}
@@ -1692,12 +1708,21 @@ function decodePreviewHtml() {
         : 'Huvudmodellen var överbelastad. Kontrollera alla rader extra noga mot bilden längst ner innan du sparar.'}
     </div>` : '';
 
-  return `
-    ${fallbackBanner}
+  const headerHtml = p.editWeekId ? `
+    <div class="form-row" style="padding:14px 16px 0">
+      <label>✏️ Redigerar kupong</label>
+      <div style="font-size:14px;font-weight:600">${PRODUCT_LABELS[p.product] || p.product} ${esc(p.dateLabel || '')}</div>
+      <div style="font-size:11.5px;color:var(--muted);margin-top:4px;line-height:1.4">Resultat "Auto" räknas fram från matchdatan. Svenska Spels officiella resultat går alltid före när det kommer.</div>
+    </div>` : `
     <div class="form-row" style="padding:14px 16px 0">
       <label>Identifierad som</label>
       <div style="font-size:14px;font-weight:600">${PRODUCT_LABELS[p.product] || p.product}</div>
-    </div>
+    </div>`;
+  const saveLabel = p.editWeekId ? '✓ Spara ändringar' : '✓ Spara kupong';
+
+  return `
+    ${fallbackBanner}
+    ${headerHtml}
     <div class="form-row" style="padding:0 16px">
       <label>Systemtyp</label>
       <input id="preview-system-type" value="${esc(p.system_type)}" oninput="decodePreview.system_type=this.value">
@@ -1713,8 +1738,15 @@ function decodePreviewHtml() {
     <div style="margin-top:8px">${rowsHtml}</div>
     <div class="form-actions">
       <button class="btn btn-outline" onclick="cancelDecodePreview()">Avbryt</button>
-      <button class="btn btn-primary" id="save-decode-btn" ${decodePreviewSaving ? 'disabled' : ''} onclick="confirmDecodePreview()">${decodePreviewSaving ? '⏳ Sparar...' : '✓ Spara kupong'}</button>
+      <button class="btn btn-primary" id="save-decode-btn" ${decodePreviewSaving ? 'disabled' : ''} onclick="confirmDecodePreview()">${decodePreviewSaving ? '⏳ Sparar...' : saveLabel}</button>
     </div>
+    ${p.editWeekId ? `
+      <div style="padding:0 16px 12px">
+        <label class="btn btn-outline" style="display:block;text-align:center;cursor:pointer">
+          📷 ${p.imageUrl ? 'Byt bild' : 'Lägg till bild'}${p.imageFile ? ' (ny bild vald)' : ''}
+          <input type="file" accept="image/*" style="display:none" onchange="onEditImageChosen(this)">
+        </label>
+      </div>` : ''}
     ${p.imageUrl ? `
       <div style="padding:14px 16px;border-top:1px solid var(--border)">
         <div style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.4px;margin-bottom:8px">Original bild – jämför och rätta ovan</div>
@@ -1730,6 +1762,80 @@ function togglePreviewPick(idx, sign) {
   render();
 }
 function updatePreviewField(idx, field, value) { decodePreview.rows[idx][field] = value; }
+function setPreviewResult(idx, sign) { decodePreview.rows[idx].settled_result = sign || null; render(); }
+function onEditImageChosen(input) {
+  const file = input.files && input.files[0];
+  if (!file || !decodePreview) return;
+  releaseDecodePreviewImage();
+  decodePreview.imageFile = file;
+  decodePreview.imageUrl = URL.createObjectURL(file);
+  render();
+}
+
+// Admin: reopen an already-saved coupon in the same editable form an upload uses (asked for
+// directly: "administrera en lapp som ligger"). Saved via /api/admin/coupon/update, which edits
+// the week in place — no new-coupon push, no uploader-rotation advance, official result and
+// notification flags kept.
+function editWeek(weekId) {
+  if (!isAdminUser()) return;
+  const week = weekById(weekId);
+  if (!week) return;
+  if (decodePreview && !confirm('Du har redan en kupong öppen för granskning. Släppa den och redigera den här istället?')) return;
+  releaseDecodePreviewImage();
+  const uploader = (state.users || []).find(u => u.display_name === week.uploaded_by);
+  decodePreview = {
+    editWeekId: week.id,
+    product: week.product || 'stryktipset',
+    draw_number: week.draw_number,
+    dateLabel: weekDateLabel(week),
+    system_type: week.system_type || 'Enkelrad',
+    rows: (week.rows || []).map(r => ({ ...r, picks: [...(r.picks || [])] })),
+    uploaded_by: week.uploaded_by,
+    uploaded_by_username: uploader ? uploader.username : null,
+    imageUrl: week.has_image ? `/api/coupon/image/${encodeURIComponent(week.id)}?t=${Date.now()}` : null,
+    imageFile: null,
+  };
+  switchTab('kupong');
+  render();
+  window.scrollTo(0, 0);
+}
+
+async function saveEditedWeek() {
+  const p = decodePreview;
+  const payload = {
+    id: p.editWeekId,
+    system_type: p.system_type,
+    uploaded_by_username: p.uploaded_by_username || undefined,
+    rows: p.rows.map(r => ({
+      row_num: r.row_num, home: r.home, away: r.away, picks: r.picks,
+      settled_result: r.settled_result || null, marked: !!r.marked,
+    })),
+  };
+  if (p.imageFile) {
+    try { payload.image_base64 = await fileToBase64(p.imageFile); }
+    catch (e) { console.error('Could not read image for storage', e); }
+  }
+  try {
+    const r = await apiFetch('/api/admin/coupon/update', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+    const data = await r.json().catch(() => ({}));
+    decodePreviewSaving = false;
+    if (data.status === 'ok') {
+      const idx = (state.weeks || []).findIndex(w => w.id === data.week.id);
+      if (idx !== -1) state.weeks[idx] = data.week;
+      releaseDecodePreviewImage();
+      decodePreview = null;
+      render();
+    } else {
+      render();
+      if (r.status !== 401) alert(`Kunde inte spara ändringarna: ${data.message || 'okänt fel'}\n\nFelkod: EDIT-${r.status}`);
+    }
+  } catch (e) {
+    decodePreviewSaving = false;
+    render();
+    alert('Kunde inte spara ändringarna — kolla uppkopplingen och försök igen.\n\nFelkod: EDIT-NET');
+    console.error(e);
+  }
+}
 function togglePreviewMarked(idx) { decodePreview.rows[idx].marked = !decodePreview.rows[idx].marked; render(); }
 // Admin-only override (see decodePreviewHtml()) — lets David upload on behalf of someone less
 // technically comfortable while still crediting the actual player, not himself: both fields are
@@ -1742,7 +1848,7 @@ function updatePreviewUploader(username) {
   decodePreview.uploaded_by_username = user.username;
 }
 function releaseDecodePreviewImage() {
-  if (decodePreview && decodePreview.imageUrl) URL.revokeObjectURL(decodePreview.imageUrl);
+  if (decodePreview && decodePreview.imageUrl && decodePreview.imageUrl.startsWith('blob:')) URL.revokeObjectURL(decodePreview.imageUrl);
 }
 function cancelDecodePreview() { releaseDecodePreviewImage(); decodePreview = null; render(); }
 function fileToBase64(file) {
@@ -1757,6 +1863,7 @@ async function confirmDecodePreview() {
   if (decodePreviewSaving) return; // already saving — ignore a double-tap
   decodePreviewSaving = true;
   render(); // shows the disabled/"⏳ Sparar..." button state immediately
+  if (decodePreview.editWeekId) return saveEditedWeek();
   // Never create a second week for a product+draw_number that already has one — if a coupon
   // somehow already exists for this exact draw, saving upserts it in place instead of duplicating.
   const targetProduct = decodePreview.product || selectedProduct;
@@ -1862,6 +1969,7 @@ function renderHistory() {
       const built = buildWeekRows(w);
       if (built.changed) anyChanged = true;
       detailHtml = `<div class="week-detail">
+        ${isAdminUser() ? `<div style="padding:10px 16px 0;text-align:right"><button class="btn-edit" onclick="editWeek('${esc(w.id)}')">✏️ Redigera kupong</button></div>` : ''}
         ${payoutBannerHtml(product, w.draw_number, built.correct, built.pending)}
         <div class="matches-meta" style="padding:8px 16px;color:var(--muted);font-size:11px">${esc(w.system_type || 'Enkelrad')}</div>
         ${built.rowsHtml}
