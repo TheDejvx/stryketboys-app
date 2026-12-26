@@ -1540,6 +1540,7 @@ def save_coupon():
     # everyone else's uploads are always attributed to themselves, whatever the payload says.
     if not requester.get('is_admin'):
         payload['uploaded_by'] = requester.get('display_name') or requester.get('username')
+        payload['uploaded_by_username'] = requester.get('username')
     weeks = data.setdefault('weeks', [])
 
     product = payload.get('product', 'stryktipset')
@@ -1567,6 +1568,13 @@ def save_coupon():
         'has_image': has_image,
         'created_at': datetime.now(timezone.utc).isoformat(),
     }
+    uploader = find_user(data, payload.get('uploaded_by_username')) if payload.get('uploaded_by_username') else None
+    if uploader:
+        week['uploaded_by_username'] = uploader.get('username')
+    if idx is not None:
+        for field in MANUAL_PAYOUT_FIELDS:  # a re-upload of the same draw keeps the entered payout
+            if field in weeks[idx]:
+                week[field] = weeks[idx][field]
 
     is_new_week = idx is None
     if idx is not None:
@@ -1588,6 +1596,48 @@ def save_coupon():
             tag=f'new-coupon-{week_id}',
         )
 
+    save_data(data)
+    return jsonify({'status': 'ok', 'week': week})
+
+# Hand-entered payout per coupon (asked for directly): the group plays reduced systems, so the
+# official payout for "N rätt" isn't what they actually won. The uploader of that coupon and an
+# admin can enter the real amount; it then wins over the official figure everywhere (Historik,
+# Statistik's totals). Lives on the week; /api/save never lets a client overwrite it.
+MANUAL_PAYOUT_FIELDS = ('manual_payout', 'manual_payout_by', 'manual_payout_at')
+
+def _is_week_uploader(user, week):
+    if week.get('uploaded_by_username'):
+        return week['uploaded_by_username'].lower() == (user.get('username') or '').lower()
+    # Older weeks only have the display name.
+    name = (week.get('uploaded_by') or '').strip().lower()
+    return bool(name) and name in ((user.get('display_name') or '').strip().lower(), (user.get('username') or '').lower())
+
+@app.route('/api/coupon/payout', methods=['POST'])
+def set_coupon_payout():
+    payload = request.json or {}
+    requester, data = _require_login()
+    if not requester:
+        return _auth_error()
+    week = next((w for w in data.get('weeks', []) if w.get('id') == payload.get('id')), None)
+    if not week:
+        return jsonify({'status': 'error', 'message': 'Kupongen finns inte längre'}), 404
+    if not (requester.get('is_admin') or _is_week_uploader(requester, week)):
+        g.auth_status = 403
+        return _auth_error()
+    amount = payload.get('amount')
+    if amount is None or amount == '':
+        for field in MANUAL_PAYOUT_FIELDS:
+            week.pop(field, None)
+    else:
+        try:
+            amount = round(float(str(amount).replace(' ', '').replace('\u00a0', '').replace(',', '.')), 2)
+        except ValueError:
+            return jsonify({'status': 'error', 'message': 'Ange vinsten som ett belopp i kronor'}), 400
+        if amount < 0 or amount > 100_000_000:
+            return jsonify({'status': 'error', 'message': 'Orimligt belopp'}), 400
+        week['manual_payout'] = amount
+        week['manual_payout_by'] = requester.get('display_name') or requester.get('username')
+        week['manual_payout_at'] = datetime.now(timezone.utc).isoformat()
     save_data(data)
     return jsonify({'status': 'ok', 'week': week})
 
@@ -1883,6 +1933,7 @@ def admin_update_coupon():
         if not target:
             return jsonify({'status': 'error', 'message': 'Okänd användare'}), 400
         week['uploaded_by'] = target.get('display_name') or target.get('username')
+        week['uploaded_by_username'] = target.get('username')
 
     image_b64 = payload.get('image_base64')
     if image_b64:
@@ -2619,6 +2670,16 @@ def save():
         # was also a privilege hole: a client could send `is_admin: true` for itself. The frontend
         # never edits users through this endpoint — everything user-related has its own endpoint.
         data['users'] = existing.get('users', [])
+        # Same for the hand-entered payout: it only changes through /api/coupon/payout, so a client
+        # that loaded before it was entered mustn't wipe it with its older copy of the week.
+        server_weeks = {w.get('id'): w for w in existing.get('weeks', [])}
+        for w in data.get('weeks') or []:
+            old = server_weeks.get(w.get('id')) or {}
+            for field in MANUAL_PAYOUT_FIELDS:
+                if field in old:
+                    w[field] = old[field]
+                else:
+                    w.pop(field, None)
         save_data(data)
         return jsonify({'status': 'ok'})
     except Exception as e:

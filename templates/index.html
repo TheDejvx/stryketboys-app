@@ -1491,6 +1491,13 @@ function payoutTableHtml(product, drawNumber, correct) {
     </div>`;
 }
 
+// Hand-entered amounts are shown exactly (öre included when there are any), not rounded.
+function fmtKrExact(amount) {
+  if (amount == null) return '–';
+  const n = Number(amount);
+  const decimals = Number.isInteger(n) ? 0 : 2;
+  return n.toLocaleString('sv-SE', { minimumFractionDigits: decimals, maximumFractionDigits: decimals }) + ' kr';
+}
 function fmtKr(amount) {
   return amount == null ? '–' : Math.round(amount).toLocaleString('sv-SE') + ' kr';
 }
@@ -1524,7 +1531,7 @@ function weekCardHtml(week, built, opts) {
       <div class="matches-meta" style="padding:8px 16px;color:var(--muted);font-size:11px">${esc(week.system_type || 'Enkelrad')}</div>
       ${built.rowsHtml}
     </div>
-    ${payoutBannerHtml(product, week.draw_number, built.correct, built.allFinished ? 0 : 1)}
+    ${week.manual_payout != null ? manualPayoutBannerHtml(week) : payoutBannerHtml(product, week.draw_number, built.correct, built.allFinished ? 0 : 1)}
     ${payoutTable ? `<div class="card">${payoutTable}</div>` : ''}`;
 }
 
@@ -2004,6 +2011,68 @@ function matchDetailHtml(weekId, row) {
   return `<div class="match-detail" onclick="event.stopPropagation()">${body}<div class="md-src">Källa: ESPN</div></div>`;
 }
 
+// ── HAND-ENTERED PAYOUT ──
+// Asked for directly: they play reduced systems, so the official payout for "N rätt" isn't what
+// they actually won. The coupon's uploader and an admin can enter the real amount
+// (POST /api/coupon/payout, which checks the same permission server-side).
+let payoutDrafts = {};   // weekId -> text typed but not saved yet
+function canEditPayout(week) {
+  const session = getSession();
+  if (!session) return false;
+  if (isAdminUser()) return true;
+  if (week.uploaded_by_username) return week.uploaded_by_username === session.username;
+  return !!week.uploaded_by && week.uploaded_by === session.display_name;
+}
+function manualPayoutBannerHtml(week) {
+  const amount = week.manual_payout;
+  const who = week.manual_payout_by ? ` <span style="font-weight:400;opacity:.8">(inlagt av ${esc(week.manual_payout_by)})</span>` : '';
+  return amount > 0
+    ? `<div class="payout-banner win">💰 Vinst: ${fmtKrExact(amount)}${who}</div>`
+    : `<div class="payout-banner none">Ingen vinst denna omgång${who}</div>`;
+}
+function payoutEditorHtml(week) {
+  if (!canEditPayout(week)) return '';
+  const id = esc(week.id);
+  const value = payoutDrafts[week.id] ?? (week.manual_payout != null ? String(week.manual_payout).replace('.', ',') : '');
+  return `<div style="padding:10px 16px 0;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+    <label style="font-size:12px;font-weight:700;color:var(--muted)">Vår vinst (kr)</label>
+    <input class="payout-input" type="text" inputmode="decimal" placeholder="t.ex. 1250" value="${esc(value)}"
+      oninput="payoutDrafts['${id}']=this.value" onkeydown="if(event.key==='Enter'){this.blur();savePayout('${id}')}"
+      style="width:110px;border:1px solid var(--border);border-radius:6px;padding:6px 8px;font-size:13px">
+    <button class="btn-edit" onclick="savePayout('${id}')">Spara</button>
+    ${week.manual_payout != null ? `<button class="btn-edit" onclick="clearPayout('${id}')">Ta bort</button>` : ''}
+  </div>`;
+}
+async function postPayout(weekId, amount) {
+  try {
+    const r = await apiFetch('/api/coupon/payout', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: weekId, amount }) });
+    const data = await r.json().catch(() => ({}));
+    if (data.status === 'ok') {
+      const idx = (state.weeks || []).findIndex(w => w.id === weekId);
+      if (idx !== -1) state.weeks[idx] = data.week;
+      delete payoutDrafts[weekId];
+      render();
+    } else if (r.status !== 401) {
+      alert(`Kunde inte spara vinsten: ${data.message || 'okänt fel'}`);
+    }
+  } catch (e) {
+    alert('Kunde inte spara vinsten — kolla uppkopplingen och försök igen.');
+  }
+}
+function savePayout(weekId) {
+  const week = weekById(weekId);
+  if (!week) return;
+  const raw = (payoutDrafts[weekId] ?? (week.manual_payout != null ? String(week.manual_payout) : '')).trim();
+  if (!raw) return clearPayout(weekId);
+  const amount = Number(raw.replace(/[\s\u00a0]/g, '').replace(',', '.'));
+  if (!Number.isFinite(amount) || amount < 0) { alert('Skriv vinsten som ett belopp i kronor, t.ex. 1250 eller 1250,50.'); return; }
+  postPayout(weekId, amount);
+}
+function clearPayout(weekId) {
+  if (!confirm('Ta bort den inlagda vinsten? Då visas Svenska Spels utdelning igen.')) return;
+  postPayout(weekId, null);
+}
+
 // ── HISTORIK ──
 let expandedWeeks = new Set();
 function toggleWeekDetail(weekId) {
@@ -2032,6 +2101,8 @@ function weekTally(week) {
 }
 function renderHistory() {
   const body = document.getElementById('history-body');
+  // Every 20s poll re-renders; skip while someone is typing a payout so the field keeps focus.
+  if (document.activeElement && document.activeElement.classList.contains('payout-input')) return;
   const weeks = [...(state.weeks || [])].reverse();
   document.getElementById('history-count').textContent = weeks.length ? `${weeks.length} st` : '';
   if (!weeks.length) {
@@ -2041,7 +2112,7 @@ function renderHistory() {
   let anyChanged = false;
   body.innerHTML = weeks.map(w => {
     const { correct, total } = weekTally(w);
-    const tallyStr = total ? `${correct}/${total} rätt` : 'Ej avgjord';
+    const tallyStr = (total ? `${correct}/${total} rätt` : 'Ej avgjord') + (w.manual_payout ? ` · ${fmtKrExact(w.manual_payout)}` : '');
     const productLabel = PRODUCT_LABELS[w.product || 'stryktipset'] || w.product;
     const expanded = expandedWeeks.has(w.id);
     let detailHtml = '';
@@ -2051,7 +2122,8 @@ function renderHistory() {
       if (built.changed) anyChanged = true;
       detailHtml = `<div class="week-detail">
         ${isAdminUser() ? `<div style="padding:10px 16px 0;text-align:right"><button class="btn-edit" onclick="editWeek('${esc(w.id)}')">✏️ Redigera kupong</button></div>` : ''}
-        ${payoutBannerHtml(product, w.draw_number, built.correct, built.allFinished ? 0 : 1)}
+        ${w.manual_payout != null ? manualPayoutBannerHtml(w) : payoutBannerHtml(product, w.draw_number, built.correct, built.allFinished ? 0 : 1)}
+        ${payoutEditorHtml(w)}
         <div class="matches-meta" style="padding:8px 16px;color:var(--muted);font-size:11px">${esc(w.system_type || 'Enkelrad')}</div>
         ${built.rowsHtml}
         ${payoutTableHtml(product, w.draw_number, built.correct)}
@@ -2121,6 +2193,9 @@ function settledWeeksSorted() {
 // null means "don't know yet" (not settled, or Svenska Spel hasn't published the payout yet) —
 // distinct from 0, a real "no win this round" result.
 function weekPayout(week) {
+  // The group plays reduced systems, so a hand-entered payout (see payoutEditorHtml()) is what
+  // they really won and always wins over the official "N rätt" figure.
+  if (week.manual_payout != null) return week.manual_payout;
   if (!isWeekFullySettled(week)) return null;
   const result = week.official_result;
   if (!result || !result.distribution) return null;
