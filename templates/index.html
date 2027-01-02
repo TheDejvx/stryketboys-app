@@ -499,6 +499,12 @@ body {
           <div class="player-grid" id="player-grid"></div>
         </div>
       </div>
+      <div class="card">
+        <div class="card-header"><h2>🎉 Kul fakta</h2></div>
+        <div id="fun-facts-body">
+          <div class="loading-row">Laddar...</div>
+        </div>
+      </div>
     </div>
 
     <!-- ADMIN (David only — tab button and content both gated client-side by is_admin; the
@@ -2011,11 +2017,28 @@ function matchDetailHtml(weekId, row) {
   return `<div class="match-detail" onclick="event.stopPropagation()">${body}<div class="md-src">Källa: ESPN</div></div>`;
 }
 
-// ── HAND-ENTERED PAYOUT ──
-// Asked for directly: they play reduced systems, so the official payout for "N rätt" isn't what
-// they actually won. The coupon's uploader and an admin can enter the real amount
-// (POST /api/coupon/payout, which checks the same permission server-side).
-let payoutDrafts = {};   // weekId -> text typed but not saved yet
+// ── HAND-ENTERED PAYOUT & STAKE ──
+// Payout: they play reduced systems, so the official payout for "N rätt" isn't what they actually
+// won. Stake: the app never stored what a coupon cost. autoStake() only works it out where the
+// picks really say what it cost: a true single row (1 kr) and an M-system (full system, 1 kr per
+// row, rows = product of picks per match). Anything else is entered by hand — a reduced (R)
+// system's row count can't be derived from the picks, and a coupon the decode labelled
+// "Enkelrad" often has garderingar anyway (real data: a 1X/1X2 coupon labelled Enkelrad would
+// have "cost" ~5 000 kr as a full system), so guessing there would be badly wrong. The coupon's uploader and an admin can
+// enter both (POST /api/coupon/payout with kind 'payout' | 'stake', same permission server-side).
+const ROW_PRICE_KR = 1;
+const MONEY_LABELS = { payout: 'vinsten', stake: 'insatsen' };
+let moneyDrafts = {};   // `${kind}:${weekId}` -> text typed but not saved yet
+function weekRowCount(week) {
+  return (week.rows || []).reduce((n, r) => n * Math.max(1, (r.picks || []).length), 1);
+}
+function autoStake(week) {
+  const rows = weekRowCount(week);
+  if (rows === 1) return ROW_PRICE_KR;
+  if (/^\s*M/i.test(week.system_type || '')) return rows * ROW_PRICE_KR;
+  return null;
+}
+function weekStake(week) { return week.manual_stake != null ? week.manual_stake : autoStake(week); }
 function canEditPayout(week) {
   const session = getSession();
   if (!session) return false;
@@ -2030,47 +2053,59 @@ function manualPayoutBannerHtml(week) {
     ? `<div class="payout-banner win">💰 Vinst: ${fmtKrExact(amount)}${who}</div>`
     : `<div class="payout-banner none">Ingen vinst denna omgång${who}</div>`;
 }
-function payoutEditorHtml(week) {
-  if (!canEditPayout(week)) return '';
+function moneyFieldHtml(week, kind, label, placeholder) {
   const id = esc(week.id);
-  const value = payoutDrafts[week.id] ?? (week.manual_payout != null ? String(week.manual_payout).replace('.', ',') : '');
-  return `<div style="padding:10px 16px 0;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-    <label style="font-size:12px;font-weight:700;color:var(--muted)">Vår vinst (kr)</label>
-    <input class="payout-input" type="text" inputmode="decimal" placeholder="t.ex. 1250" value="${esc(value)}"
-      oninput="payoutDrafts['${id}']=this.value" onkeydown="if(event.key==='Enter'){this.blur();savePayout('${id}')}"
+  const stored = week['manual_' + kind];
+  const value = moneyDrafts[`${kind}:${week.id}`] ?? (stored != null ? String(stored).replace('.', ',') : '');
+  return `<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+    <label style="font-size:12px;font-weight:700;color:var(--muted);min-width:92px">${label}</label>
+    <input class="payout-input" type="text" inputmode="decimal" placeholder="${esc(placeholder)}" value="${esc(value)}"
+      oninput="moneyDrafts['${kind}:${id}']=this.value" onkeydown="if(event.key==='Enter'){this.blur();saveMoney('${id}','${kind}')}"
       style="width:110px;border:1px solid var(--border);border-radius:6px;padding:6px 8px;font-size:13px">
-    <button class="btn-edit" onclick="savePayout('${id}')">Spara</button>
-    ${week.manual_payout != null ? `<button class="btn-edit" onclick="clearPayout('${id}')">Ta bort</button>` : ''}
+    <button class="btn-edit" onclick="saveMoney('${id}','${kind}')">Spara</button>
+    ${stored != null ? `<button class="btn-edit" onclick="clearMoney('${id}','${kind}')">Ta bort</button>` : ''}
   </div>`;
 }
-async function postPayout(weekId, amount) {
+function payoutEditorHtml(week) {
+  if (!canEditPayout(week)) return '';
+  const auto = autoStake(week);
+  const stakePlaceholder = auto != null ? `beräknat ${auto}` : 'fyll i';
+  return `<div style="padding:10px 16px 0;display:flex;flex-direction:column;gap:6px">
+    ${moneyFieldHtml(week, 'stake', 'Insats (kr)', stakePlaceholder)}
+    ${moneyFieldHtml(week, 'payout', 'Vår vinst (kr)', 't.ex. 1250')}
+  </div>`;
+}
+async function postMoney(weekId, kind, amount) {
   try {
-    const r = await apiFetch('/api/coupon/payout', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: weekId, amount }) });
+    const r = await apiFetch('/api/coupon/payout', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: weekId, kind, amount }) });
     const data = await r.json().catch(() => ({}));
     if (data.status === 'ok') {
       const idx = (state.weeks || []).findIndex(w => w.id === weekId);
       if (idx !== -1) state.weeks[idx] = data.week;
-      delete payoutDrafts[weekId];
+      delete moneyDrafts[`${kind}:${weekId}`];
       render();
     } else if (r.status !== 401) {
-      alert(`Kunde inte spara vinsten: ${data.message || 'okänt fel'}`);
+      alert(`Kunde inte spara ${MONEY_LABELS[kind]}: ${data.message || 'okänt fel'}`);
     }
   } catch (e) {
-    alert('Kunde inte spara vinsten — kolla uppkopplingen och försök igen.');
+    alert(`Kunde inte spara ${MONEY_LABELS[kind]} — kolla uppkopplingen och försök igen.`);
   }
 }
-function savePayout(weekId) {
+function saveMoney(weekId, kind) {
   const week = weekById(weekId);
   if (!week) return;
-  const raw = (payoutDrafts[weekId] ?? (week.manual_payout != null ? String(week.manual_payout) : '')).trim();
-  if (!raw) return clearPayout(weekId);
+  const stored = week['manual_' + kind];
+  const raw = (moneyDrafts[`${kind}:${weekId}`] ?? (stored != null ? String(stored) : '')).trim();
+  if (!raw) return stored != null ? clearMoney(weekId, kind) : undefined;
   const amount = Number(raw.replace(/[\s\u00a0]/g, '').replace(',', '.'));
-  if (!Number.isFinite(amount) || amount < 0) { alert('Skriv vinsten som ett belopp i kronor, t.ex. 1250 eller 1250,50.'); return; }
-  postPayout(weekId, amount);
+  if (!Number.isFinite(amount) || amount < 0) { alert(`Skriv ${MONEY_LABELS[kind]} som ett belopp i kronor, t.ex. 1250 eller 1250,50.`); return; }
+  postMoney(weekId, kind, amount);
 }
-function clearPayout(weekId) {
-  if (!confirm('Ta bort den inlagda vinsten? Då visas Svenska Spels utdelning igen.')) return;
-  postPayout(weekId, null);
+function clearMoney(weekId, kind) {
+  const msg = kind === 'payout' ? 'Ta bort den inlagda vinsten? Då visas Svenska Spels utdelning igen.'
+                                : 'Ta bort den inlagda insatsen? Då räknas den ut från raderna igen (går inte för R-system).';
+  if (!confirm(msg)) return;
+  postMoney(weekId, kind, null);
 }
 
 // ── HISTORIK ──
@@ -2208,11 +2243,15 @@ function renderTotals() {
   if (!el) return;
   const weeks = state.weeks || [];
   const settled = weeks.filter(isWeekFullySettled);
-  let totalWon = 0, knownPayouts = 0;
+  let totalWon = 0, knownPayouts = 0, totalStake = 0, knownStakes = 0, net = 0, netCount = 0;
   const byUploader = {};
+  const missingStake = [];
   weeks.forEach(w => {
+    const stake = weekStake(w);
+    if (stake === null) missingStake.push(w); else { knownStakes++; totalStake += stake; }
     const payout = weekPayout(w);
     if (payout === null) return;
+    if (stake !== null) { net += payout - stake; netCount++; }
     knownPayouts++;
     totalWon += payout;
     const name = w.uploaded_by || '–';
@@ -2222,21 +2261,127 @@ function renderTotals() {
   Object.keys(byUploader).forEach(name => {
     if (byUploader[name] > topAmount) { topAmount = byUploader[name]; topName = name; }
   });
+  const card = (label, value, sub, color) => `
+      <div class="stat-card" style="flex:1;min-width:130px">
+        <div class="stat-label">${label}</div>
+        <div class="stat-value"${color ? ` style="color:${color}"` : ''}>${value}</div>
+        <div style="font-size:11px;color:var(--muted);margin-top:2px">${sub}</div>
+      </div>`;
   el.innerHTML = `
-    <div style="display:flex;gap:16px;flex-wrap:wrap">
-      <div class="stat-card" style="flex:1;min-width:140px">
-        <div class="stat-label">Totalt bettat</div>
-        <div class="stat-value">${weeks.length} st</div>
-        <div style="font-size:11px;color:var(--muted);margin-top:2px">kupong(er) spelade totalt</div>
-      </div>
-      <div class="stat-card" style="flex:1;min-width:140px">
-        <div class="stat-label">Totalt inspelat</div>
-        <div class="stat-value">${fmtKr(totalWon)}</div>
-        <div style="font-size:11px;color:var(--muted);margin-top:2px">${knownPayouts}/${settled.length} avgjorda kupong(er) har känd utdelning</div>
-      </div>
+    <div style="display:flex;gap:12px;flex-wrap:wrap">
+      ${card('Totalt bettat', `${weeks.length} st`, 'kupong(er) spelade totalt')}
+      ${card('Spelat för', fmtKr(totalStake), `${knownStakes}/${weeks.length} kupong(er) med känd insats`)}
+      ${card('Totalt inspelat', fmtKr(totalWon), `${knownPayouts}/${settled.length} avgjorda med känd utdelning`)}
+      ${netCount ? card('Netto', (net > 0 ? '+' : '') + fmtKr(net), `vinst minus insats, ${netCount} kupong(er) där båda är kända`, net >= 0 ? 'var(--win)' : 'var(--loss)') : ''}
     </div>
     ${topName ? `<div style="margin-top:12px;font-size:13px">🥇 <b>${esc(topName)}</b> har spelat in mest: ${fmtKr(topAmount)}</div>` : ''}
+    ${missingStake.length ? `<div style="margin-top:8px;font-size:11.5px;color:var(--muted);line-height:1.4">
+      Insatsen räknas ut automatiskt bara för enkelrader och M-system (1 kr per rad). ${missingStake.length} kupong(er) saknar insats –
+      uppladdaren eller admin fyller i den under Historik: ${missingStake.map(w => esc(weekDateLabel(w))).join(', ')}</div>` : ''}
   `;
+}
+
+// ── KUL FAKTA ──
+// Asked for directly: a bit of fun at the bottom of Statistik — best, worst, streaks and so on.
+// Everything is computed from fully settled coupons only (like the rest of the tab).
+function weekSortKey(w) {
+  const starts = (w.rows || []).map(r => r.match_start).filter(Boolean).sort();
+  return starts[0] || w.created_at || '';
+}
+function renderFunFacts() {
+  const el = document.getElementById('fun-facts-body');
+  if (!el) return;
+  const chrono = (state.weeks || []).filter(isWeekFullySettled).sort((a, b) => weekSortKey(a).localeCompare(weekSortKey(b)));
+  if (!chrono.length) {
+    el.innerHTML = `<div class="no-data"><div class="icon">🎉</div><div>Kul fakta dyker upp när första kupongen är avgjord.</div></div>`;
+    return;
+  }
+  const who = w => `${esc(weekDateLabel(w))} · ${esc(w.uploaded_by || '–')}`;
+  const pct = (n, d) => d ? Math.round(100 * n / d) : 0;
+  const facts = [];
+  const tally = w => weekTally(w).correct;
+
+  // Best / worst round (ties: the most recent one)
+  let best = chrono[0], worst = chrono[0];
+  chrono.forEach(w => { if (tally(w) >= tally(best)) best = w; if (tally(w) <= tally(worst)) worst = w; });
+  facts.push(['🏅', 'Bästa omgången', `${tally(best)} rätt – ${who(best)}`]);
+  facts.push(['💩', 'Sämsta omgången', `${tally(worst)} rätt – ${who(worst)}`]);
+
+  // Biggest win
+  const paid = chrono.filter(w => (weekPayout(w) || 0) > 0);
+  if (paid.length) {
+    const top = paid.reduce((a, b) => weekPayout(b) >= weekPayout(a) ? b : a);
+    facts.push(['💸', 'Största vinsten', `${fmtKrExact(weekPayout(top))} – ${who(top)}`]);
+  }
+
+  // Win streak / drought (weeks with an unknown payout are skipped, not counted)
+  let bestWin = 0, bestDry = 0, run = 0, runWin = null;
+  chrono.forEach(w => {
+    const p = weekPayout(w);
+    if (p === null) return;
+    const win = p > 0;
+    run = (win === runWin) ? run + 1 : 1;
+    runWin = win;
+    if (win) bestWin = Math.max(bestWin, run); else bestDry = Math.max(bestDry, run);
+  });
+  if (bestWin) facts.push(['🔥', 'Längsta vinstsviten', `${bestWin} omgång${bestWin > 1 ? 'ar' : ''} i rad med pengar`]);
+  if (bestDry) facts.push(['🥶', 'Längsta torkan', `${bestDry} omgång${bestDry > 1 ? 'ar' : ''} i rad utan vinst${runWin === false && run === bestDry ? ' (pågår just nu)' : ''}`]);
+
+  // So close
+  const twelves = chrono.filter(w => tally(w) === (w.rows || []).length - 1);
+  if (twelves.length) facts.push(['😫', 'Så nära', `${twelves.length} gång${twelves.length > 1 ? 'er' : ''} en rad från full pott (12 rätt): ${twelves.map(w => esc(weekDateLabel(w))).join(', ')}`]);
+
+  // Most expensive coupon
+  const staked = chrono.filter(w => weekStake(w) != null);
+  if (staked.length) {
+    const dear = staked.reduce((a, b) => weekStake(b) >= weekStake(a) ? b : a);
+    facts.push(['🏦', 'Dyraste kupongen', `${fmtKrExact(weekStake(dear))} – ${who(dear)}`]);
+  }
+
+  // Row-level stats
+  let rowsTotal = 0, rowsRight = 0, wrong = 0, wrongX = 0, withX = 0;
+  const outcomes = { '1': 0, 'X': 0, '2': 0 };
+  const perUploader = {};
+  const teams = {};
+  chrono.forEach(w => {
+    const name = w.uploaded_by || '–';
+    const u = perUploader[name] || (perUploader[name] = { rows: 0, right: 0, won: 0, staked: 0 });
+    (w.rows || []).forEach(r => {
+      rowsTotal++; u.rows++;
+      if (outcomes[r.settled_result] != null) outcomes[r.settled_result]++;
+      if ((r.picks || []).includes('X')) withX++;
+      if ((r.picks || []).includes(r.settled_result)) { rowsRight++; u.right++; }
+      else { wrong++; if (r.settled_result === 'X') wrongX++; }
+      [r.home, r.away].forEach(t => { if (t) teams[t] = (teams[t] || 0) + 1; });
+    });
+    const p = weekPayout(w), st = weekStake(w);
+    if (p != null && st != null) { u.won += p; u.staked += st; }
+  });
+  facts.push(['🎲', 'Så slutar matcherna', `1: ${pct(outcomes['1'], rowsTotal)} % · X: ${pct(outcomes['X'], rowsTotal)} % · 2: ${pct(outcomes['2'], rowsTotal)} %`]);
+  if (wrong) facts.push(['🤝', 'Krysset fäller er', `${wrongX} av era ${wrong} missar var oavgjort (X). Ni har med X på ${pct(withX, rowsTotal)} % av matcherna.`]);
+
+  const people = Object.entries(perUploader).filter(([, u]) => u.rows);
+  if (people.length > 1) {
+    const sharp = people.reduce((a, b) => (b[1].right / b[1].rows) >= (a[1].right / a[1].rows) ? b : a);
+    const blunt = people.reduce((a, b) => (b[1].right / b[1].rows) <= (a[1].right / a[1].rows) ? b : a);
+    facts.push(['🎯', 'Vassast tippare', `${esc(sharp[0])} – ${pct(sharp[1].right, sharp[1].rows)} % rätt matcher`]);
+    facts.push(['🙈', 'Mest ute och cyklar', `${esc(blunt[0])} – ${pct(blunt[1].right, blunt[1].rows)} % rätt matcher`]);
+  }
+  const investors = people.filter(([, u]) => u.staked > 0);
+  if (investors.length) {
+    const roi = investors.reduce((a, b) => (b[1].won / b[1].staked) >= (a[1].won / a[1].staked) ? b : a);
+    facts.push(['📈', 'Bäst avkastning', `${esc(roi[0])} – fick tillbaka ${pct(roi[1].won, roi[1].staked)} % av insatsen`]);
+  }
+  const favTeam = Object.entries(teams).sort((a, b) => b[1] - a[1])[0];
+  if (favTeam) facts.push(['⚽', 'Vanligaste laget på kupongen', `${esc(favTeam[0])} (${favTeam[1]} gånger)`]);
+  facts.push(['📋', 'Totalt', `${chrono.length} avgjorda kuponger, ${rowsTotal} matcher, ${rowsRight} rätt (${pct(rowsRight, rowsTotal)} %)`]);
+
+  el.innerHTML = facts.map(([icon, title, text]) => `
+    <div style="display:flex;gap:10px;padding:10px 16px;border-bottom:1px solid var(--border);align-items:flex-start">
+      <div style="font-size:20px;line-height:1.2">${icon}</div>
+      <div style="min-width:0"><div style="font-weight:700;font-size:13px">${title}</div>
+        <div style="font-size:12.5px;color:var(--muted);margin-top:1px">${text}</div></div>
+    </div>`).join('');
 }
 
 function renderGroupAverage() {
@@ -2322,6 +2467,7 @@ function renderStats() {
   renderRecentResults();
   renderMarathon();
   renderPerfectWeeks();
+  renderFunFacts();
 }
 function renderPlayers() {
   document.getElementById('player-grid').innerHTML = (state.users || []).map(u => {

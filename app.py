@@ -1572,7 +1572,7 @@ def save_coupon():
     if uploader:
         week['uploaded_by_username'] = uploader.get('username')
     if idx is not None:
-        for field in MANUAL_PAYOUT_FIELDS:  # a re-upload of the same draw keeps the entered payout
+        for field in MANUAL_MONEY_FIELDS:  # a re-upload of the same draw keeps the entered payout
             if field in weeks[idx]:
                 week[field] = weeks[idx][field]
 
@@ -1599,11 +1599,14 @@ def save_coupon():
     save_data(data)
     return jsonify({'status': 'ok', 'week': week})
 
-# Hand-entered payout per coupon (asked for directly): the group plays reduced systems, so the
-# official payout for "N rätt" isn't what they actually won. The uploader of that coupon and an
-# admin can enter the real amount; it then wins over the official figure everywhere (Historik,
-# Statistik's totals). Lives on the week; /api/save never lets a client overwrite it.
-MANUAL_PAYOUT_FIELDS = ('manual_payout', 'manual_payout_by', 'manual_payout_at')
+# Hand-entered money per coupon (asked for directly). Payout: the group plays reduced systems, so
+# the official payout for "N rätt" isn't what they actually won. Stake: the app never stored what a
+# coupon cost; the frontend works it out for full systems (1 kr per row), but a reduced system's
+# row count can't be derived from the picks, so it's entered by hand. The uploader of that coupon
+# and an admin can enter either; it lives on the week, and /api/save never lets a client
+# overwrite it. A re-upload of the same draw keeps both.
+MONEY_KINDS = {'payout': 'vinsten', 'stake': 'insatsen'}
+MANUAL_MONEY_FIELDS = tuple(f'manual_{k}{suffix}' for k in MONEY_KINDS for suffix in ('', '_by', '_at'))
 
 def _is_week_uploader(user, week):
     if week.get('uploaded_by_username'):
@@ -1614,10 +1617,14 @@ def _is_week_uploader(user, week):
 
 @app.route('/api/coupon/payout', methods=['POST'])
 def set_coupon_payout():
+    """{id, amount, kind: 'payout' (default) | 'stake'}; amount null/'' clears it."""
     payload = request.json or {}
     requester, data = _require_login()
     if not requester:
         return _auth_error()
+    kind = payload.get('kind') or 'payout'
+    if kind not in MONEY_KINDS:
+        return jsonify({'status': 'error', 'message': 'Okänd typ'}), 400
     week = next((w for w in data.get('weeks', []) if w.get('id') == payload.get('id')), None)
     if not week:
         return jsonify({'status': 'error', 'message': 'Kupongen finns inte längre'}), 404
@@ -1625,19 +1632,20 @@ def set_coupon_payout():
         g.auth_status = 403
         return _auth_error()
     amount = payload.get('amount')
+    field = f'manual_{kind}'
     if amount is None or amount == '':
-        for field in MANUAL_PAYOUT_FIELDS:
-            week.pop(field, None)
+        for suffix in ('', '_by', '_at'):
+            week.pop(field + suffix, None)
     else:
         try:
             amount = round(float(str(amount).replace(' ', '').replace('\u00a0', '').replace(',', '.')), 2)
         except ValueError:
-            return jsonify({'status': 'error', 'message': 'Ange vinsten som ett belopp i kronor'}), 400
+            return jsonify({'status': 'error', 'message': f'Ange {MONEY_KINDS[kind]} som ett belopp i kronor'}), 400
         if amount < 0 or amount > 100_000_000:
             return jsonify({'status': 'error', 'message': 'Orimligt belopp'}), 400
-        week['manual_payout'] = amount
-        week['manual_payout_by'] = requester.get('display_name') or requester.get('username')
-        week['manual_payout_at'] = datetime.now(timezone.utc).isoformat()
+        week[field] = amount
+        week[field + '_by'] = requester.get('display_name') or requester.get('username')
+        week[field + '_at'] = datetime.now(timezone.utc).isoformat()
     save_data(data)
     return jsonify({'status': 'ok', 'week': week})
 
@@ -2675,7 +2683,7 @@ def save():
         server_weeks = {w.get('id'): w for w in existing.get('weeks', [])}
         for w in data.get('weeks') or []:
             old = server_weeks.get(w.get('id')) or {}
-            for field in MANUAL_PAYOUT_FIELDS:
+            for field in MANUAL_MONEY_FIELDS:
                 if field in old:
                     w[field] = old[field]
                 else:
