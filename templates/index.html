@@ -2019,25 +2019,14 @@ function matchDetailHtml(weekId, row) {
 
 // ── HAND-ENTERED PAYOUT & STAKE ──
 // Payout: they play reduced systems, so the official payout for "N rätt" isn't what they actually
-// won. Stake: the app never stored what a coupon cost. autoStake() only works it out where the
-// picks really say what it cost: a true single row (1 kr) and an M-system (full system, 1 kr per
-// row, rows = product of picks per match). Anything else is entered by hand — a reduced (R)
-// system's row count can't be derived from the picks, and a coupon the decode labelled
-// "Enkelrad" often has garderingar anyway (real data: a 1X/1X2 coupon labelled Enkelrad would
-// have "cost" ~5 000 kr as a full system), so guessing there would be badly wrong. The coupon's uploader and an admin can
-// enter both (POST /api/coupon/payout with kind 'payout' | 'stake', same permission server-side).
-const ROW_PRICE_KR = 1;
+// won. Stake: the app never stored what a coupon cost. The group plays for the same amount every
+// week (576 kr, told directly), so that's the default; a coupon that cost something else can
+// have its own stake entered by hand. The coupon's uploader and an admin can enter both
+// (POST /api/coupon/payout with kind 'payout' | 'stake', same permission server-side).
+const STANDARD_STAKE_KR = 576;
 const MONEY_LABELS = { payout: 'vinsten', stake: 'insatsen' };
 let moneyDrafts = {};   // `${kind}:${weekId}` -> text typed but not saved yet
-function weekRowCount(week) {
-  return (week.rows || []).reduce((n, r) => n * Math.max(1, (r.picks || []).length), 1);
-}
-function autoStake(week) {
-  const rows = weekRowCount(week);
-  if (rows === 1) return ROW_PRICE_KR;
-  if (/^\s*M/i.test(week.system_type || '')) return rows * ROW_PRICE_KR;
-  return null;
-}
+function autoStake(week) { return STANDARD_STAKE_KR; }
 function weekStake(week) { return week.manual_stake != null ? week.manual_stake : autoStake(week); }
 function canEditPayout(week) {
   const session = getSession();
@@ -2069,7 +2058,7 @@ function moneyFieldHtml(week, kind, label, placeholder) {
 function payoutEditorHtml(week) {
   if (!canEditPayout(week)) return '';
   const auto = autoStake(week);
-  const stakePlaceholder = auto != null ? `beräknat ${auto}` : 'fyll i';
+  const stakePlaceholder = `standard ${auto}`;
   return `<div style="padding:10px 16px 0;display:flex;flex-direction:column;gap:6px">
     ${moneyFieldHtml(week, 'stake', 'Insats (kr)', stakePlaceholder)}
     ${moneyFieldHtml(week, 'payout', 'Vår vinst (kr)', 't.ex. 1250')}
@@ -2276,8 +2265,9 @@ function renderTotals() {
     </div>
     ${topName ? `<div style="margin-top:12px;font-size:13px">🥇 <b>${esc(topName)}</b> har spelat in mest: ${fmtKr(topAmount)}</div>` : ''}
     ${missingStake.length ? `<div style="margin-top:8px;font-size:11.5px;color:var(--muted);line-height:1.4">
-      Insatsen räknas ut automatiskt bara för enkelrader och M-system (1 kr per rad). ${missingStake.length} kupong(er) saknar insats –
-      uppladdaren eller admin fyller i den under Historik: ${missingStake.map(w => esc(weekDateLabel(w))).join(', ')}</div>` : ''}
+      ${missingStake.length} kupong(er) saknar insats – uppladdaren eller admin fyller i den under Historik:
+      ${missingStake.map(w => esc(weekDateLabel(w))).join(', ')}</div>` : ''}
+    <div style="margin-top:8px;font-size:11.5px;color:var(--muted)">Insatsen är ${STANDARD_STAKE_KR} kr per omgång om inget annat har fyllts i under Historik.</div>
   `;
 }
 
@@ -2333,7 +2323,7 @@ function renderFunFacts() {
 
   // Most expensive coupon
   const staked = chrono.filter(w => weekStake(w) != null);
-  if (staked.length) {
+  if (staked.length && new Set(staked.map(weekStake)).size > 1) {
     const dear = staked.reduce((a, b) => weekStake(b) >= weekStake(a) ? b : a);
     facts.push(['🏦', 'Dyraste kupongen', `${fmtKrExact(weekStake(dear))} – ${who(dear)}`]);
   }
